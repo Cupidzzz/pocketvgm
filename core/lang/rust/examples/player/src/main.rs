@@ -25,6 +25,7 @@ mod font;
 mod support;
 mod sleep;
 mod ui;
+mod viz;
 
 /// Результат воспроизведения: что делать дальше в плейлисте
 #[derive(Clone, Copy, PartialEq)]
@@ -1229,6 +1230,9 @@ fn resume_wait(sink: &mut CmdSink, ticks: u32) {
 /// Кнопки Pocket (cont1_key)
 const BTN_LEFT: u16 = 1 << 2;
 const BTN_RIGHT: u16 = 1 << 3;
+const BTN_X: u16 = 1 << 6;
+const BTN_Y: u16 = 1 << 7;
+const BTN_L: u16 = 1 << 8;
 
 /// Обработка кнопок во время воспроизведения: влево/вправо — треки
 /// плейлиста, A — пауза, B — стоп. `mode` — биты контрол-регистра
@@ -1334,6 +1338,7 @@ fn song_loop(
     song_select: Option<&'static str>,
     lens: &[u32],
     gb_diag: bool,
+    viz_enabled: bool,
     mut start_song: impl FnMut(u8),
     draw: impl Fn(u8),
 ) -> Ctl {
@@ -1343,17 +1348,34 @@ fn song_loop(
     let mut b = Buttons::new();
     let mut shown_s = u32::MAX;
     let mut vu_last = 0u32;
+    let mut viz = viz::Viz::new();
+    let mut viz_last = 0u32;
     loop {
         vu_tick(&mut vu_last);
         let edge = b.take();
-        if edge & BTN_DOWN != 0 {
+        if viz_enabled && edge & BTN_X != 0 {
+            viz.on = !viz.on;
+            if viz.on {
+                viz.clear_history();
+            } else {
+                draw(song);
+                shown_s = u32::MAX;
+            }
+        } else if viz_enabled && viz.on && edge & BTN_L != 0 {
+            viz.selected = (viz.selected + 1) % viz::LANES;
+        } else if viz_enabled && viz.on && edge & BTN_Y != 0 {
+            viz.mask ^= 1 << viz.selected;
+            chipbox_write(0x56, viz.mask);
+        } else if edge & BTN_DOWN != 0 {
             song = if song + 1 >= num_songs { 0 } else { song + 1 };
             start_song(song);
-            draw(song);
+            viz.clear_history();
+            if !viz.on { draw(song); }
         } else if edge & BTN_UP != 0 {
             song = if song == 0 { num_songs.saturating_sub(1) } else { song - 1 };
             start_song(song);
-            draw(song);
+            viz.clear_history();
+            if !viz.on { draw(song); }
         } else if edge & BTN_RIGHT != 0 {
             return Ctl::Next;
         } else if edge & BTN_LEFT != 0 {
@@ -1408,6 +1430,24 @@ fn song_loop(
             start_song(song);
             draw(song);
             shown_s = u32::MAX;
+        }
+        if viz_enabled && viz.on {
+            // ~30 Hz: tick_count is 44100 Hz
+            let t = chipbox_read(0x18) / 1470;
+            if t != viz_last {
+                viz_last = t;
+                let mut regs = [0u8; 22];
+                for w in 0..6 {
+                    let word = chipbox_read(0x50 + w);
+                    for i in 0..4 {
+                        if w * 4 + i < 22 {
+                            regs[w * 4 + i] = (word >> (8 * i)) as u8;
+                        }
+                    }
+                }
+                viz.sample(&regs);
+                viz.draw("2A03");
+            }
         }
         for _ in 0..20_000 {
             core::hint::spin_loop();
@@ -1511,7 +1551,8 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
         );
     };
 
-    song_loop(num_songs, song, mode, pl, Some("NSF songs"), &[], false, move |s| {
+    chipbox_write(0x56, 0x1F); // viz: все каналы APU включены
+    song_loop(num_songs, song, mode, pl, Some("NSF songs"), &[], false, true, move |s| {
         // Стаб: SEI, банки (если надо), A=песня X=0(NTSC) Y=0, JSR INIT,
         // цикл по play-тику ($5FF0), JSR PLAY
         let mut stub: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
@@ -1675,7 +1716,7 @@ fn gbs_play(data: &[u8], pl: &PlayCtx) -> Ctl {
         );
     };
 
-    song_loop(num_songs, song, 0xC, pl, Some("GBS songs"), &[], true, move |s| {
+    song_loop(num_songs, song, 0xC, pl, Some("GBS songs"), &[], true, false, move |s| {
         // Стаб: $00-$60 — RST/IRQ-трамплины JP LOAD+n (GBS-спека: драйверы
         // зовут RST как подпрограммы по LOAD+n — Metal Masters и др.);
         // тело на $00A0 (бут-инъекция железа приводит PC туда с $0000)
@@ -1887,7 +1928,7 @@ fn sid_play(data: &[u8], pl: &PlayCtx) -> Ctl {
         );
     };
 
-    song_loop(num_songs, start_song, 0x14, pl, None, &lens, false, move |s| {
+    song_loop(num_songs, start_song, 0x14, pl, None, &lens, false, false, move |s| {
         ctrl_mode(0); // остановить CPU
 
         // чистый образ: нули + данные + стаб + векторы

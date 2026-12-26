@@ -57,6 +57,10 @@
 //   0x3A W  — фазовый инкремент WonderSwan (по умолчанию 3.072 МГц)
 //   0x3B W  — гейн WonderSwan, 1/64 доли, стерео
 //   0x3F RW — ФНЧ PC Engine AV Booster 4 кГц: бит 0 — включён
+//   0x50-0x55 R — viz: тень регистров APU $4000-$4015 (последняя запись
+//            CPU или секвенсора), по 4 байта в слове, младший — меньший адрес
+//   0x56 RW — viz: маска включения каналов APU [4:0] {DMC,NOI,TRI,SQ2,SQ1},
+//            сброс 5'b11111; глушит канал на входе микшера APU
 //
 // Режим GBS (бит 3 регистра 0x2, запуск — бит 2, как NSF): SM83 + GB APU
 // (gbsbox, свой клоковый домен ~4.19 МГц); GBS-данные в том же регионе
@@ -338,6 +342,12 @@ module chipbox #(
   // чтение WB 0x1B, чистятся софт-сбросом
   reg [15:0] p_acks = 0;
   reg [15:0] snd_wr = 0;
+  // Viz (разбор NSF по каналам): тень последних записей в регистры APU
+  // $4000-$4015 и маска включения каналов для микшера. Тень пишется в
+  // том же always, что и dbg_last_* (строб записи APU на фронте PHI2),
+  // читается фирмварью словами 0x50-0x55, маска — регистр 0x56.
+  reg [7:0] viz_shadow[22];
+  reg [4:0] viz_chan_en = 5'b11111;
   // VRC6 (контрол бит 7): экспаншен-чипы NSF, записи $9xxx-$Bxxx от 6502
   reg vrc6_en = 0;
   reg vrc6_wr = 0;
@@ -910,7 +920,10 @@ module chipbox #(
             // софт-сброс обязан чистить и запись: rd_ptr обнуляется в
             // секвенсоре, и без обнуления wr_ptr FIFO «воскресает» со
             // старым содержимым кольца (переигрывание прошлого трека)
-            if (data_write[0]) wr_ptr <= 0;
+            if (data_write[0]) begin
+              wr_ptr <= 0;
+              viz_chan_en <= 5'b11111;
+            end
           end
           5'h12: sid_phase_inc <= data_write;
           5'h13: sid_v8580 <= data_write[0];
@@ -1003,6 +1016,7 @@ module chipbox #(
               wb_served <= 0;
             end
           end
+          7'h56: viz_chan_en <= data_write[4:0];
           7'h41: begin
             for (int i = 0; i < 4; i++) begin
               if (data_write[i]) sleep_result_t[i] <= ~sleep_result_t[i];
@@ -1071,6 +1085,13 @@ module chipbox #(
             vu_take <= ~vu_take; // очистить пики после чтения
           end
           7'h40: data_read <= ofile_read_data;
+          7'h50: data_read <= {viz_shadow[3], viz_shadow[2], viz_shadow[1], viz_shadow[0]};
+          7'h51: data_read <= {viz_shadow[7], viz_shadow[6], viz_shadow[5], viz_shadow[4]};
+          7'h52: data_read <= {viz_shadow[11], viz_shadow[10], viz_shadow[9], viz_shadow[8]};
+          7'h53: data_read <= {viz_shadow[15], viz_shadow[14], viz_shadow[13], viz_shadow[12]};
+          7'h54: data_read <= {viz_shadow[19], viz_shadow[18], viz_shadow[17], viz_shadow[16]};
+          7'h55: data_read <= {16'b0, viz_shadow[21], viz_shadow[20]};
+          7'h56: data_read <= {27'b0, viz_chan_en};
           7'h41: data_read <= {30'b0, sleep_req_t};
 `ifdef M4_HAS_SPC
           7'h42: data_read <= {15'b0, spc_load_addr};
@@ -1670,7 +1691,7 @@ module chipbox #(
       .DIN(apu_din_mux),
       .RW(apu_rw_mux),
       .CS(apu_cs_mux),
-      .audio_channels(5'b11111),
+      .audio_channels(viz_chan_en),
       .DmaData(apu_dma_data),
       .get_or_put(nes_odd),
       .DmaAck(apu_dma_ack),
@@ -1818,6 +1839,7 @@ module chipbox #(
       dbg_apu_ce <= dbg_apu_ce + 1'b1;
       dbg_last_a <= apu_addr_mux;
       dbg_last_d <= apu_din_mux;
+      if (apu_addr_mux <= 5'h15) viz_shadow[apu_addr_mux] <= apu_din_mux;
     end
   end
 

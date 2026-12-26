@@ -9,8 +9,8 @@ use core::sync::atomic::{
 
 const FB_BASE: *mut u16 = 0x40C0_0000 as *mut u16;
 const FB_BACK: *mut u16 = 0x40C2_0000 as *mut u16;
-const W: usize = 266;
-const H: usize = 240;
+pub const W: usize = 266;
+pub const H: usize = 240;
 
 static DRAW_BASE: AtomicUsize = AtomicUsize::new(0x40C0_0000);
 static DISPLAY_BASE: AtomicUsize = AtomicUsize::new(0x40C0_0000);
@@ -93,6 +93,24 @@ fn clear_buffer(base: *mut u16) {
     for i in 0..W * H {
         unsafe { base.add(i).write_volatile(BG) };
     }
+}
+
+/// Filled rectangle, clipped by put_px bounds (viz lanes).
+pub fn rect(x: usize, y: usize, w: usize, h: usize, c: u16) {
+    for yy in y..y + h {
+        for xx in x..x + w {
+            put_px(xx, yy, c);
+        }
+    }
+}
+
+/// Frame wrappers for the viz view (same double-buffer path as screen()).
+pub fn viz_begin() {
+    begin_frame();
+}
+
+pub fn viz_present() {
+    present();
 }
 
 fn put_px(x: usize, y: usize, c: u16) {

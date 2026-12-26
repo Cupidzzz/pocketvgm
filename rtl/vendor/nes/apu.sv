@@ -1128,12 +1128,14 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 	defparam Dmc.SSREG_INDEX_DMC1 = SSREG_INDEX_DMC1;
 	defparam Dmc.SSREG_INDEX_DMC2 = SSREG_INDEX_DMC2;
 
+	// audio_channels: per-channel enable mask {DMC,NOI,TRI,SQ2,SQ1}
+	// (PocketVGM viz mute); all-ones = stock behaviour.
 	APUMixer mixer (
-		.square1      (Sq1Sample),
-		.square2      (Sq2Sample),
-		.noise        (NoiSample),
-		.triangle     (TriSample),
-		.dmc          (DmcSample),
+		.square1      (audio_channels[0] ? Sq1Sample : 4'd0),
+		.square2      (audio_channels[1] ? Sq2Sample : 4'd0),
+		.noise        (audio_channels[3] ? NoiSample : 4'd0),
+		.triangle     (audio_channels[2] ? TriSample : 4'd0),
+		.dmc          (audio_channels[4] ? DmcSample : 7'd0),
 		.sample       (Sample)
 	);
 
