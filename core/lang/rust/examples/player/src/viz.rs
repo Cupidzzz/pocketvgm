@@ -22,6 +22,16 @@ const COLORS: [u16; LANES] = [0xFBE0, 0x07FF, 0x07E0, 0xF81F, 0xFFE0];
 /// Keep in sync with DLY_SAMPLES in chipbox.sv.
 pub const RHYTHM_TRAVEL_COLS: usize = 45;
 
+/// Hold-note bridging: NSF drivers often re-articulate a long note
+/// every beat (length/envelope reload), so the real level briefly
+/// drops between segments of the same pitch. Silent gaps up to this
+/// many columns (~130 ms at 30 Hz) between same-pitch segments
+/// (+-1 semitone, to tolerate vibrato) are bridged into one hold
+/// bar, and only the first segment head counts as an onset for the
+/// judgment flash. Longer gaps or pitch changes are real note heads.
+const BRIDGE_GAP: usize = 4;
+const BRIDGE_PITCH_TOL: i16 = 1;
+
 pub struct Viz {
     pub on: bool,
     pub rhythm: bool,
@@ -68,6 +78,69 @@ impl Viz {
         self.hist[lane][idx]
     }
 
+    /// Nearest sounding column strictly older than `age`, searching
+    /// up to BRIDGE_GAP + 1 columns back. Returns (distance, midi).
+    fn older_sounding(&self, lane: usize, age: usize) -> Option<(usize, i16)> {
+        for d in 1..=BRIDGE_GAP + 1 {
+            if age + d >= COLS {
+                break; // do not wrap the ring into the newest samples
+            }
+            let (m, v) = self.at_age(lane, age + d);
+            if v > 0 && m >= 0 {
+                return Some((d, m));
+            }
+        }
+        None
+    }
+
+    /// Effective column for drawing: (midi, volume, is_head).
+    /// Silent columns inside a short same-pitch gap are bridged
+    /// (see BRIDGE_GAP) so re-articulated long notes draw as one
+    /// continuous hold bar. is_head marks a true note head: no
+    /// same-pitch sounding column within bridging distance before
+    /// it (older side), i.e. first onset after silence, after a
+    /// long gap, or at a pitch change.
+    fn effective(&self, lane: usize, age: usize) -> (i16, u8, bool) {
+        let (midi, vol) = self.at_age(lane, age);
+        if vol > 0 && midi >= 0 {
+            let is_head = match self.older_sounding(lane, age) {
+                Some((_, older_m)) => (older_m - midi).abs() > BRIDGE_PITCH_TOL,
+                None => true,
+            };
+            return (midi, vol, is_head);
+        }
+        // Silent: bridge if same-pitch segments flank a short gap.
+        let mut newer: Option<(usize, i16, u8)> = None;
+        for d in 1..=BRIDGE_GAP + 1 {
+            if age < d {
+                break;
+            }
+            let (m, v) = self.at_age(lane, age - d);
+            if v > 0 && m >= 0 {
+                newer = Some((d, m, v));
+                break;
+            }
+        }
+        let mut older: Option<(usize, i16, u8)> = None;
+        for d in 1..=BRIDGE_GAP + 1 {
+            if age + d >= COLS {
+                break;
+            }
+            let (m, v) = self.at_age(lane, age + d);
+            if v > 0 && m >= 0 {
+                older = Some((d, m, v));
+                break;
+            }
+        }
+        if let (Some((dn, mn, vn)), Some((do_, mo, vo))) = (newer, older) {
+            // Total silent gap between the flanking segments.
+            if dn + do_ - 1 <= BRIDGE_GAP && (mn - mo).abs() <= BRIDGE_PITCH_TOL {
+                return ((mn + mo) / 2, vn.min(vo), false);
+            }
+        }
+        (-1, 0, false)
+    }
+
     pub fn draw_rhythm(&mut self, title: &str) {
         ui::viz_begin();
         ui::text(12, 4, "NSF RHYTHM", ui::ACCENT, 1);
@@ -89,24 +162,35 @@ impl Viz {
             }
             ui::rect(judge_x, y0, 208, 1, ui::DIM);
             ui::rect(judge_x, y0 + lane_h - 1, 208, 1, ui::DIM);
-            // Onset crossing the judgment line this tick -> hit flash.
-            let (m_now, v_now) = self.at_age(lane, RHYTHM_TRAVEL_COLS);
-            let (m_prev, v_prev) = self.at_age(lane, RHYTHM_TRAVEL_COLS + 1);
-            if v_now > 0 && (v_prev == 0 || m_prev != m_now) {
+            // True note head crossing the judgment line -> hit flash.
+            // Re-articulated segments of a hold note are bridged by
+            // effective(), so they neither flash nor break the bar;
+            // while a hold crosses the line the zone glows steadily.
+            let (_, v_now, head_now) = self.effective(lane, RHYTHM_TRAVEL_COLS);
+            if v_now > 0 && head_now {
                 self.flash[lane] = 6;
             }
             if self.flash[lane] > 0 {
                 self.flash[lane] -= 1;
                 ui::rect(judge_x - 3, y0 + 1, 7, lane_h - 2, 0xFFFF);
+            } else if v_now > 0 && !muted {
+                // Hold note on the line: steady dim lane-colour glow.
+                let glow = (COLORS[lane] >> 1) & 0x7BEF;
+                ui::rect(judge_x - 3, y0 + 1, 7, lane_h - 2, glow);
             }
             for age in 0..RHYTHM_TRAVEL_COLS + 4 {
-                let (midi, vol) = self.at_age(lane, age);
+                let (midi, vol, is_head) = self.effective(lane, age);
                 if midi < 0 || vol == 0 {
                     continue;
                 }
                 let m = midi.clamp(24, 96) as usize;
                 let y = y0 + (96 - m) * (lane_h - 8) / 72 + 3;
-                let h = 2 + (vol as usize).min(15) / 4; // 2..5 px
+                // Note heads draw taller so hold starts read clearly.
+                let h = if is_head {
+                    7
+                } else {
+                    2 + (vol as usize).min(15) / 4 // 2..5 px
+                };
                 // age 0 = newest (spawn, right); age = TRAVEL = judgment
                 // line; older notes continue left past the line, dimmed.
                 let x = (judge_x as i32
@@ -117,7 +201,7 @@ impl Viz {
                 } else {
                     COLORS[lane]
                 };
-                ui::rect(x, y + (5 - h) / 2, px, h, c);
+                ui::rect(x, y + (7 - h) / 2 - 1, px, h, c);
             }
             // Judgment line on top of notes.
             ui::rect(judge_x, y0, 2, lane_h, ui::ACCENT);
@@ -155,28 +239,26 @@ impl Viz {
             ui::rect(plot_x, y0 + lane_h - 1, plot_w, 1, ui::DIM);
             ui::rect(plot_x, y0 + lane_h / 2, plot_w, 1, 0x2104);
             // Newest column at the left edge (next to the labels, where
-            // the eye reads), older columns extending right. col 0 is
-            // the oldest sample in the ring, so x is mirrored.
-            for col in 0..COLS {
-                let idx = (self.head + col) % COLS;
-                let (midi, vol) = self.hist[lane][idx];
+            // the eye reads), older columns extending right. Hold
+            // notes are bridged the same way as in rhythm view.
+            for age in 0..COLS {
+                let (midi, vol, is_head) = self.effective(lane, age);
                 if midi < 0 || vol == 0 {
                     continue;
                 }
                 // Map midi 24..=96 onto the lane, high notes up.
                 // Bar height capped at 3 px so always-on lanes
-                // (triangle) don't merge into a solid block.
+                // (triangle) don't merge into a solid block; note
+                // heads draw 5 px so hold starts read clearly.
                 let m = midi.clamp(24, 96) as usize;
                 let y = y0 + (96 - m) * (lane_h - 6) / 72 + 2;
-                let h = 1 + (vol as usize).min(15) / 6; // 1..3 px
+                let h = if is_head {
+                    5
+                } else {
+                    1 + (vol as usize).min(15) / 6 // 1..3 px
+                };
                 let c = if muted { ui::DIM } else { COLORS[lane] };
-                ui::rect(
-                    plot_x + (COLS - 1 - col) * col_w,
-                    y + (3 - h) / 2,
-                    col_w,
-                    h,
-                    c,
-                );
+                ui::rect(plot_x + age * col_w, y + (5 - h) / 2 - 1, col_w, h, c);
             }
             // Playhead: newest notes appear just right of this line.
             ui::rect(plot_x - 2, y0, 1, lane_h, ui::ACCENT);
