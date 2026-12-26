@@ -80,6 +80,9 @@ impl Viz {
             ui::rect(plot_x, y0, plot_w, 1, ui::DIM);
             ui::rect(plot_x, y0 + lane_h - 1, plot_w, 1, ui::DIM);
             ui::rect(plot_x, y0 + lane_h / 2, plot_w, 1, 0x2104);
+            // Newest column at the left edge (next to the labels, where
+            // the eye reads), older columns extending right. col 0 is
+            // the oldest sample in the ring, so x is mirrored.
             for col in 0..COLS {
                 let idx = (self.head + col) % COLS;
                 let (midi, vol) = self.hist[lane][idx];
@@ -93,8 +96,16 @@ impl Viz {
                 let y = y0 + (96 - m) * (lane_h - 6) / 72 + 2;
                 let h = 1 + (vol as usize).min(15) / 6; // 1..3 px
                 let c = if muted { ui::DIM } else { COLORS[lane] };
-                ui::rect(plot_x + col * col_w, y + (3 - h) / 2, col_w, h, c);
+                ui::rect(
+                    plot_x + (COLS - 1 - col) * col_w,
+                    y + (3 - h) / 2,
+                    col_w,
+                    h,
+                    c,
+                );
             }
+            // Playhead: newest notes appear just right of this line.
+            ui::rect(plot_x - 2, y0, 1, lane_h, ui::ACCENT);
         }
         ui::text(
             12,

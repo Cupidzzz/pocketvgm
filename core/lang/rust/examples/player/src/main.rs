@@ -1357,6 +1357,7 @@ fn song_loop(
             viz.on = !viz.on;
             if viz.on {
                 viz.clear_history();
+                viz_last = u32::MAX; // sample+draw immediately, no tick wait
             } else {
                 draw(song);
                 shown_s = u32::MAX;
@@ -1370,11 +1371,13 @@ fn song_loop(
             song = if song + 1 >= num_songs { 0 } else { song + 1 };
             start_song(song);
             viz.clear_history();
+            viz_last = u32::MAX;
             if !viz.on { draw(song); }
         } else if edge & BTN_UP != 0 {
             song = if song == 0 { num_songs.saturating_sub(1) } else { song - 1 };
             start_song(song);
             viz.clear_history();
+            viz_last = u32::MAX;
             if !viz.on { draw(song); }
         } else if edge & BTN_RIGHT != 0 {
             return Ctl::Next;
@@ -1428,7 +1431,9 @@ fn song_loop(
             }
             song += 1;
             start_song(song);
-            draw(song);
+            viz.clear_history();
+            viz_last = u32::MAX;
+            if !viz.on { draw(song); }
             shown_s = u32::MAX;
         }
         if viz_enabled && viz.on {
