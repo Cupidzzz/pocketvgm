@@ -45,6 +45,15 @@ const COLORS_HI: [u16; LANES] = [
     rgb(0xFF, 0xF0, 0x90),
 ];
 const MUTED_NOTE: u16 = rgb(0x55, 0x55, 0x66);
+/// Dark mortar / bottom-edge variant per channel (pixel bricks).
+const COLORS_DARK: [u16; LANES] = [
+    rgb(0x8A, 0x4E, 0x14), // SQ1
+    rgb(0x16, 0x5E, 0x78), // SQ2
+    rgb(0x24, 0x6E, 0x30), // TRI
+    rgb(0x5E, 0x2E, 0x72), // NOI
+    rgb(0x7A, 0x66, 0x14), // DMC
+];
+const MUTED_MORTAR: u16 = rgb(0x2E, 0x2E, 0x3A);
 
 /// Layout shared by breakdown and rhythm views.
 const TOP: usize = 18; // first lane y (below toolbar)
@@ -84,6 +93,10 @@ fn channel_panel(viz: &Viz, lane: usize) {
     let chip = if muted { MUTED_NOTE } else { COLORS[lane] };
     ui::rect(6, y0 + LANE_H / 2 - 5, 9, 9, chip);
     ui::rect(6, y0 + LANE_H / 2 - 5, 9, 2, if muted { FS_TEXT_DIM } else { COLORS_HI[lane] });
+    // Brick mortar on the chip, matching the note style.
+    let chip_mortar = if muted { MUTED_MORTAR } else { COLORS_DARK[lane] };
+    ui::rect(10, y0 + LANE_H / 2 - 5, 1, 9, chip_mortar);
+    ui::rect(6, y0 + LANE_H / 2 + 3, 9, 1, chip_mortar);
     let label_color = if muted { FS_TEXT_DIM } else { FS_TEXT };
     ui::text(18, y0 + LANE_H / 2 - 4, LABELS[lane], label_color, 1);
     if muted {
@@ -117,23 +130,53 @@ fn pitch_y(y0: usize, midi: i16) -> usize {
     y0 + (96 - m) * (LANE_H - 8) / 72 + 4
 }
 
-/// Solid note block with lighter top edge; heads brighter/taller.
-fn note_block(x: usize, y_center: usize, w: usize, lane: usize, vol: u8, is_head: bool, muted: bool) {
+/// Pixel-brick note column (design 3): chunky solid channel-colour
+/// block with a dark bottom edge and dark vertical mortar lines
+/// segmenting long notes into ~12 px bricks. Mortar phase is keyed
+/// to the sample's age, so the brick pattern is attached to the
+/// note samples and travels with them while scrolling instead of
+/// sliding through the note. Heads are brighter/taller and carry a
+/// small light highlight dash near the top, like the mockup.
+fn note_block(
+    x: usize,
+    y_center: usize,
+    w: usize,
+    lane: usize,
+    vol: u8,
+    is_head: bool,
+    muted: bool,
+    age: usize,
+) {
+    // Chunkier than the old bars; volume adds at most 2 px so
+    // adjacent pitch rows are not buried.
     let h = if is_head {
-        6
+        8
     } else {
-        3 + (vol as usize).min(15) / 6 // 3..5 px
+        5 + (vol as usize).min(15) / 6 // 5..7 px
     };
-    let y = y_center + (6 - h) / 2 - 2;
-    let (body, edge) = if muted {
-        (MUTED_NOTE, FS_TEXT_DIM)
+    let y = y_center + (8 - h) / 2 - 3;
+    let (body, edge, mortar) = if muted {
+        (MUTED_NOTE, FS_TEXT_DIM, MUTED_MORTAR)
     } else if is_head {
-        (COLORS_HI[lane], 0xFFFF)
+        (COLORS_HI[lane], 0xFFFF, COLORS_DARK[lane])
     } else {
-        (COLORS[lane], COLORS_HI[lane])
+        (COLORS[lane], COLORS_HI[lane], COLORS_DARK[lane])
     };
     ui::rect(x, y, w, h, body);
+    // Light top edge + dark bottom edge give the brick its bevel.
     ui::rect(x, y, w, 1, edge);
+    ui::rect(x, y + h - 1, w, 1, mortar);
+    // Mortar line every ~12 px: breakdown columns are 2 px
+    // (6 cols/brick), rhythm columns 4 px (3 cols/brick).
+    let seg_cols = (12 / w).max(1);
+    if age % seg_cols == seg_cols - 1 {
+        let mw = if w >= 4 { 2 } else { 1 };
+        ui::rect(x + w - mw, y, mw, h, mortar);
+    }
+    if is_head && w >= 2 {
+        // Highlight dash near the top of the head brick.
+        ui::rect(x, y + 2, w.min(4), 2, 0xFFFF);
+    }
 }
 
 /// Rhythm mode: audio is delayed 72000 samples (1.5 s @ 48 kHz) in
@@ -309,6 +352,7 @@ impl Viz {
                     vol,
                     is_head,
                     muted || age > RHYTHM_TRAVEL_COLS,
+                    age,
                 );
             }
             // Judgment line on top of notes.
@@ -343,6 +387,7 @@ impl Viz {
                     vol,
                     is_head,
                     muted,
+                    age,
                 );
             }
         }
