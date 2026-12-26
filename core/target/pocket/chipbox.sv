@@ -816,6 +816,7 @@ module chipbox #(
     end
 `endif
 
+`ifdef M4_HAS_HOME
     // Кольцо задержки rhythm: по тогглу сэмпла из микса ставим 4 операции
     // PSRAM (wrL, wrR, rdL, rdR) в хвост арбитра. Сэмпл-период 48 кГц —
     // ~1190 тактов, операции занимают десятки, CPU-фетчи не голодают.
@@ -853,6 +854,7 @@ module chipbox #(
       end
     end
 
+`endif
     // Арбитр внешней памяти:
     // ROM SegaPCM > DMC > CPU NSF > ADPCM-поток > записи секвенсора > загрузка
     if (!mem_busy && !mem_rd && !mem_wr
@@ -942,6 +944,7 @@ module chipbox #(
         mem_wbe <= 2'b11;
         up_addr <= up_addr + 23'd2;
         up_pending <= 0;
+`ifdef M4_HAS_HOME
       end else if (dly_op == 3'd1) begin
         mem_wr <= 1;
         mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur, 1'b0};
@@ -962,6 +965,7 @@ module chipbox #(
         mem_rd <= 1;
         mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur - DLY_SAMPLES, 1'b1};
         dly_wait <= 1;
+`endif
       end
     end
 
@@ -3156,21 +3160,14 @@ module chipbox #(
                     : out_pre_r)
                     : dly_primed ? dly_out_r : 16'sd0;
 `else
-        dly_in_l <= out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
-                  : out_mode == 2'd2 ? narrow_of(sat16(avg_l), sat16(avg_r))
-                  : sat16(avg_l);
-        dly_in_r <= out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
-                  : out_mode == 2'd2 ? narrow_of(sat16(avg_r), sat16(avg_l))
-                  : sat16(avg_r);
-        dly_tick_t <= ~dly_tick_t;
-        chip_left  <= !dly_en ? (out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
+        // Задержка rhythm только в домашнем варианте (NSF); аркада/SNES
+        // идут прямым путём — там нет ни NSF, ни свободной площади.
+        chip_left  <= out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
                     : out_mode == 2'd2 ? narrow_of(sat16(avg_l), sat16(avg_r))
-                    : sat16(avg_l))
-                    : dly_primed ? dly_out_l : 16'sd0;
-        chip_right <= !dly_en ? (out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
+                    : sat16(avg_l);
+        chip_right <= out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
                     : out_mode == 2'd2 ? narrow_of(sat16(avg_r), sat16(avg_l))
-                    : sat16(avg_r))
-                    : dly_primed ? dly_out_r : 16'sd0;
+                    : sat16(avg_r);
 `endif
         chip_sample_toggle <= ~chip_sample_toggle;
       end
