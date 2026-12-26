@@ -1445,7 +1445,7 @@ fn song_loop(
                         }
                     }
                 }
-                viz.sample(&regs);
+                viz.sample(&regs, chipbox_read(0x57));
                 viz.draw("2A03");
             }
         }

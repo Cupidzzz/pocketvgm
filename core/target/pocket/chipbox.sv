@@ -61,6 +61,9 @@
 //            CPU или секвенсора), по 4 байта в слове, младший — меньший адрес
 //   0x56 RW — viz: маска включения каналов APU [4:0] {DMC,NOI,TRI,SQ2,SQ1},
 //            сброс 5'b11111; глушит канал на входе микшера APU
+//   0x57 R  — viz: реальные уровни каналов APU {DMC,NOI,TRI,SQ2,SQ1} по
+//            4 бита; 0 = канал молчит (счётчики длины/огибающей/линейный
+//            истекли), независимо от содержимого регистров тени
 //
 // Режим GBS (бит 3 регистра 0x2, запуск — бит 2, как NSF): SM83 + GB APU
 // (gbsbox, свой клоковый домен ~4.19 МГц); GBS-данные в том же регионе
@@ -348,6 +351,7 @@ module chipbox #(
   // читается фирмварью словами 0x50-0x55, маска — регистр 0x56.
   reg [7:0] viz_shadow[22];
   reg [4:0] viz_chan_en = 5'b11111;
+  wire [19:0] apu_viz_levels; // из APU, читается словом 0x57
   // VRC6 (контрол бит 7): экспаншен-чипы NSF, записи $9xxx-$Bxxx от 6502
   reg vrc6_en = 0;
   reg vrc6_wr = 0;
@@ -1092,6 +1096,7 @@ module chipbox #(
           7'h54: data_read <= {viz_shadow[19], viz_shadow[18], viz_shadow[17], viz_shadow[16]};
           7'h55: data_read <= {16'b0, viz_shadow[21], viz_shadow[20]};
           7'h56: data_read <= {27'b0, viz_chan_en};
+          7'h57: data_read <= {12'b0, apu_viz_levels};
           7'h41: data_read <= {30'b0, sleep_req_t};
 `ifdef M4_HAS_SPC
           7'h42: data_read <= {15'b0, spc_load_addr};
@@ -1702,6 +1707,7 @@ module chipbox #(
       .IRQ(),
       .get_ce(),
       .put_ce(),
+      .viz_levels(apu_viz_levels),
       .SaveStateBus_Din(64'd0),
       .SaveStateBus_Adr(10'd0),
       .SaveStateBus_wren(1'b0),

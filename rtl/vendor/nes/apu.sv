@@ -140,7 +140,10 @@ module SquareChan (
 	input  logic       get_or_put,
 	input  logic       Enabled,
 	output logic [3:0] Sample,
-	output logic       IsNonZero
+	output logic       IsNonZero,
+	// Viz: envelope level gated by length counter + valid freq
+	// (not duty phase, so a 30 Hz sampler sees steady activity).
+	output logic [3:0] Level
 );
 
 	// Register 1
@@ -173,6 +176,7 @@ module SquareChan (
 
 	assign ValidFreq = (MMC5 && allow_us) || ((|Period[10:3]) && (SweepNegate || ~NewSweepPeriod[11]));
 	assign Sample = (~lc | ~ValidFreq | ~DutyEnabledUsed) ? 4'd0 : Envelope;
+	assign Level = (~lc | ~ValidFreq) ? 4'd0 : Envelope;
 
 	LenCounterUnit LenSq (
 		.clk            (clk),
@@ -286,7 +290,9 @@ module TriangleChan (
 	input  logic       LinCtr_Clock,
 	input  logic       Enabled,
 	output logic [3:0] Sample,
-	output logic       IsNonZero
+	output logic       IsNonZero,
+	// Viz: fixed display level while length + linear counters run.
+	output logic [3:0] Level
 );
 	logic [10:0] Period, applied_period, TimerCtr;
 	logic [4:0] SeqPos;
@@ -304,6 +310,7 @@ module TriangleChan (
 	assign subunit_write = (Addr == 0 || Addr == 3) & write;
 
 	assign Sample = (applied_period > 1 || allow_us) ? (SeqPos[3:0] ^ {4{~SeqPos[4]}}) : sample_latch;
+	assign Level = (lc & ~LinCtrZero & (applied_period > 1 || allow_us)) ? 4'd9 : 4'd0;
 
 	LenCounterUnit LenTri (
 		.clk            (clk),
@@ -395,7 +402,9 @@ module NoiseChan (
 	input  logic       Env_Clock,
 	input  logic       Enabled,
 	output logic [3:0] Sample,
-	output logic       IsNonZero
+	output logic       IsNonZero,
+	// Viz: envelope level gated by length counter (not LFSR phase).
+	output logic [3:0] Level
 );
 	logic ShortMode;
 	logic [14:0] Shift;
@@ -410,6 +419,7 @@ module NoiseChan (
 
 	// Produce the output signal
 	assign Sample = (~lc || Shift[14]) ? 4'd0 : Envelope;
+	assign Level = ~lc ? 4'd0 : Envelope;
 
 	LenCounterUnit LenNoi (
 		.clk            (clk),
@@ -901,6 +911,10 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 	output logic        IRQ,            // IRQ asserted high == asserted
 	output logic        get_ce,         // Clock enable for a get cycle
 	output logic        put_ce,         // Clock enable for a put cycle
+	// Viz: per-channel display levels {DMC,NOI,TRI,SQ2,SQ1}, 4 bits
+	// each; zero means the channel is really silent (length/envelope/
+	// linear counters expired), regardless of register contents.
+	output logic [19:0] viz_levels,
 	// savestates
 	input       [63:0]  SaveStateBus_Din,
 	input       [ 9:0]  SaveStateBus_Adr,
@@ -962,6 +976,7 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 
 	logic [4:0] Enabled;
 	logic [3:0] Sq1Sample,Sq2Sample,TriSample,NoiSample;
+	logic [3:0] Sq1Level,Sq2Level,TriLevel,NoiLevel;
 	logic [6:0] DmcSample;
 	logic DmcIrq;
 	logic IsDmcActive;
@@ -1037,7 +1052,8 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 		.get_or_put   (get_or_put),
 		.Enabled      (Enabled[0]),
 		.Sample       (Sq1Sample),
-		.IsNonZero    (Sq1NonZero)
+		.IsNonZero    (Sq1NonZero),
+		.Level        (Sq1Level)
 	);
 
 	SquareChan Squ2 (
@@ -1058,7 +1074,8 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 		.get_or_put   (get_or_put),
 		.Enabled      (Enabled[1]),
 		.Sample       (Sq2Sample),
-		.IsNonZero    (Sq2NonZero)
+		.IsNonZero    (Sq2NonZero),
+		.Level        (Sq2Level)
 	);
 
 	TriangleChan Tri (
@@ -1077,7 +1094,8 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 		.LinCtr_Clock (ClkE),
 		.Enabled      (Enabled[2]),
 		.Sample       (TriSample),
-		.IsNonZero    (TriNonZero)
+		.IsNonZero    (TriNonZero),
+		.Level        (TriLevel)
 	);
 
 	NoiseChan Noi (
@@ -1096,7 +1114,8 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 		.Env_Clock    (ClkE),
 		.Enabled      (Enabled[3]),
 		.Sample       (NoiSample),
-		.IsNonZero    (NoiNonZero)
+		.IsNonZero    (NoiNonZero),
+		.Level        (NoiLevel)
 	);
 
 	DmcChan Dmc (
@@ -1127,6 +1146,12 @@ module APU #(parameter [9:0] SSREG_INDEX_TOP, parameter [9:0] SSREG_INDEX_DMC1, 
 	);
 	defparam Dmc.SSREG_INDEX_DMC1 = SSREG_INDEX_DMC1;
 	defparam Dmc.SSREG_INDEX_DMC2 = SSREG_INDEX_DMC2;
+
+	// DMC viz level: activity while a sample is playing (enable
+	// clears at sample end unless looping), height from DAC level.
+	wire [3:0] DmcLevel = !IsDmcActive ? 4'd0 :
+		(DmcSample[6:3] < 4'd4 ? 4'd4 : DmcSample[6:3]);
+	assign viz_levels = {DmcLevel, NoiLevel, TriLevel, Sq2Level, Sq1Level};
 
 	// audio_channels: per-channel enable mask {DMC,NOI,TRI,SQ2,SQ1}
 	// (PocketVGM viz mute); all-ones = stock behaviour.

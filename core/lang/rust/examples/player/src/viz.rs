@@ -1,12 +1,9 @@
 //! NSF channel-breakdown view (viz): five 2A03 lanes with scrolling
-//! note bars, decoded from the APU register shadow in chipbox
-//! (Wishbone words 0x50-0x55, mask register 0x56).
-//!
-//! The shadow only sees register writes, so envelope decay and length
-//! counters are approximated: a channel shows as sounding while its
-//! $4015 enable bit is set and its volume field is non-zero (constant
-//! volume) or an envelope is running (shown at a fixed level). This
-//! matches the web prototype the view is modelled on.
+//! note bars. Pitch comes from the APU register shadow in chipbox
+//! (Wishbone words 0x50-0x55, mask register 0x56); sounding/volume
+//! comes from the real per-channel levels exported by the APU
+//! (word 0x57, {DMC,NOI,TRI,SQ2,SQ1} nibbles), so expired length /
+//! envelope / linear counters read as silence and gaps match audio.
 
 use crate::ui;
 
@@ -46,9 +43,9 @@ impl Viz {
         self.head = 0;
     }
 
-    /// Sample the shadow registers once and append a column.
-    pub fn sample(&mut self, regs: &[u8; 22]) {
-        let notes = decode(regs);
+    /// Sample shadow registers + real channel levels, append a column.
+    pub fn sample(&mut self, regs: &[u8; 22], levels: u32) {
+        let notes = decode(regs, levels);
         for lane in 0..LANES {
             self.hist[lane][self.head] = notes[lane];
         }
@@ -136,55 +133,40 @@ fn pulse_midi(t: u16) -> i16 {
     24 + best as i16
 }
 
-fn env_volume(r0: u8) -> u8 {
-    if r0 & 0x10 != 0 {
-        r0 & 0x0F // constant volume
-    } else {
-        10 // envelope running: fixed display level
-    }
-}
-
-/// Decode shadow regs $4000-$4015 into per-lane (midi, volume).
-pub fn decode(r: &[u8; 22]) -> [(i16, u8); LANES] {
-    let enable = r[0x15];
+/// Decode shadow regs $4000-$4015 (pitch) + APU levels word
+/// (sounding/volume) into per-lane (midi, volume). A zero level
+/// nibble means really silent, whatever the registers say.
+pub fn decode(r: &[u8; 22], levels: u32) -> [(i16, u8); LANES] {
+    let level = |lane: usize| ((levels >> (lane * 4)) & 0xF) as u8;
     let mut out = [(-1i16, 0u8); LANES];
-    // Pulse 1/2: regs +0 duty/env, +2 period lo, +3 period hi
+    // Pulse 1/2: regs +2 period lo, +3 period hi
     for ch in 0..2 {
-        if enable >> ch & 1 == 0 {
-            continue;
-        }
-        let base = ch * 4;
-        let vol = env_volume(r[base]);
+        let vol = level(ch);
         if vol == 0 {
             continue;
         }
+        let base = ch * 4;
         let t = ((r[base + 3] as u16 & 0x07) << 8) | r[base + 2] as u16;
         if t < 8 {
             continue; // ultrasonic / muted by sweep range on hardware
         }
         out[ch] = (pulse_midi(t), vol);
     }
-    // Triangle: $4008 linear counter, $400A/B period (half pulse rate)
-    if enable & 0x04 != 0 && r[0x08] & 0x7F != 0 {
+    // Triangle: $400A/B period (half pulse rate)
+    if level(2) != 0 {
         let t = ((r[0x0B] as u16 & 0x07) << 8) | r[0x0A] as u16;
         if t >= 2 {
-            // Triangle has no volume control; display level 9 keeps
-            // its bar in line with the pulse lanes.
-            out[2] = (pulse_midi(t) - 12, 9);
+            out[2] = (pulse_midi(t) - 12, level(2));
         }
     }
-    // Noise: $400C env, $400E period index; pitch is a proxy
-    if enable & 0x08 != 0 {
-        let vol = env_volume(r[0x0C]);
-        if vol != 0 {
-            let idx = (r[0x0E] & 0x0F) as i16;
-            out[3] = (40 + (15 - idx), vol);
-        }
+    // Noise: $400E period index; pitch is a proxy
+    if level(3) != 0 {
+        let idx = (r[0x0E] & 0x0F) as i16;
+        out[3] = (40 + (15 - idx), level(3));
     }
-    // DPCM: $4011 direct level; activity from enable bit
-    if enable & 0x10 != 0 {
-        let level = r[0x11] & 0x7F;
-        out[4] = (36, (level / 8).max(4));
+    // DPCM: activity/level from APU, no pitch
+    if level(4) != 0 {
+        out[4] = (36, level(4));
     }
     out
 }
