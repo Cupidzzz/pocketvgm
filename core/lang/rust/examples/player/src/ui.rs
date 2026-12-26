@@ -16,6 +16,18 @@ static DRAW_BASE: AtomicUsize = AtomicUsize::new(0x40C0_0000);
 static DISPLAY_BASE: AtomicUsize = AtomicUsize::new(0x40C0_0000);
 static VU_L: AtomicUsize = AtomicUsize::new(0);
 static VU_R: AtomicUsize = AtomicUsize::new(0);
+// Viz (channel-breakdown) view owns the whole frame while active:
+// incremental painters (VU meter, progress band, subtitle scroll)
+// must not draw over the lanes.
+static VIZ_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_viz_active(on: bool) {
+    VIZ_ACTIVE.store(on as usize, Relaxed);
+}
+
+fn viz_active() -> bool {
+    VIZ_ACTIVE.load(Relaxed) != 0
+}
 
 pub const BG: u16 = 0x0841; // почти чёрный с синевой
 pub const FG: u16 = 0xFFFF;
@@ -106,6 +118,7 @@ pub fn rect(x: usize, y: usize, w: usize, h: usize, c: u16) {
 
 /// Frame wrappers for the viz view (same double-buffer path as screen()).
 pub fn viz_begin() {
+    set_viz_active(true);
     begin_frame();
 }
 
@@ -182,6 +195,9 @@ fn band(y: usize, s: &str, color: u16) {
 
 /// Двигает окно на знак каждый третий тик: 4 знака/с при опросе 12 Гц.
 pub fn scroll_tick() {
+    if viz_active() {
+        return;
+    }
     let len = SCROLL_LEN.load(Relaxed);
     if len == 0 {
         return;
@@ -269,6 +285,9 @@ fn hline(y: usize, c: u16) {
 const STATUS_Y: usize = 164;
 
 pub fn status(s: &str) {
+    if viz_active() {
+        return;
+    }
     for y in STATUS_Y..STATUS_Y + 16 {
         for x in 0..W {
             put_px(x, y, BG);
@@ -295,11 +314,17 @@ fn fmt_time(buf: &mut [u8; 8], s: u32) -> &str {
 }
 
 pub fn stop_clock() {
+    if viz_active() {
+        return;
+    }
     let mut buf = [0u8; 8];
     text(12, PROG_Y, fmt_time(&mut buf, 0), FG, 1);
 }
 
 pub fn progress(cur: u32, total: u32, diag: &str) {
+    if viz_active() {
+        return;
+    }
     for y in PROG_Y..PROG_Y + 22 {
         for x in 0..W {
             put_px(x, y, BG);
@@ -351,6 +376,13 @@ fn vu_bar(y: usize, old: usize, new: usize) {
 }
 
 pub fn vu(l: u16, r: u16) {
+    if viz_active() {
+        // Keep the delta state fresh so bars don't jump on return.
+        let maxw = W - 40;
+        VU_L.store(l as usize * maxw / 32768, Relaxed);
+        VU_R.store(r as usize * maxw / 32768, Relaxed);
+        return;
+    }
     let maxw = W - 40;
     let lw = l as usize * maxw / 32768;
     let rw = r as usize * maxw / 32768;
@@ -364,6 +396,7 @@ pub fn vu(l: u16, r: u16) {
 
 /// Браузер плейлиста: список с курсором, '*' у играющего трека
 pub fn browser(names: &[&str], cursor: usize, playing: usize, title: &str) {
+    set_viz_active(false);
     begin_frame();
     text(12, 8, title, ACCENT, 1);
     let rows = 20usize;
@@ -395,6 +428,7 @@ pub fn browser(names: &[&str], cursor: usize, playing: usize, title: &str) {
 pub fn title(version: &str, core: crate::support::CoreKind) {
     use crate::support::CoreKind;
 
+    set_viz_active(false);
     begin_frame();
     text(12, 20, "PocketVGM", ACCENT, 2);
     let core_name = match core {
@@ -474,6 +508,7 @@ pub fn screen(
     song: Option<(u8, u8)>,
     track: Option<(usize, usize)>,
 ) {
+    set_viz_active(false);
     begin_frame();
 
     // Шапка ужата в одну строку обычного кегля. Раньше формат стоял

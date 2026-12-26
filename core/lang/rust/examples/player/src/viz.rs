@@ -11,8 +11,8 @@
 use crate::ui;
 
 /// History columns kept per lane; one column is sampled per viz tick
-/// (~30 Hz from song_loop), so the window covers about 3.7 seconds.
-pub const COLS: usize = 110;
+/// (~30 Hz from song_loop), so the window covers about 3.5 seconds.
+pub const COLS: usize = 104;
 pub const LANES: usize = 5;
 
 pub const LABELS: [&str; LANES] = ["SQ1", "SQ2", "TRI", "NOI", "DMC"];
@@ -57,23 +57,27 @@ impl Viz {
 
     pub fn draw(&self, title: &str) {
         ui::viz_begin();
-        ui::text(8, 4, "NSF VIZ", ui::ACCENT, 1);
-        ui::text(72, 4, title, ui::DIM, 1);
-        let top = 18usize;
-        let lane_h = 38usize;
-        let plot_x = 36usize;
-        let plot_w = ui::W - plot_x - 4;
-        let col_w = plot_w / COLS; // 2 px per column
+        ui::text(12, 4, "NSF VIZ", ui::ACCENT, 1);
+        ui::text(76, 4, title, ui::DIM, 1);
+        // Layout: header 4..12, lanes 16..211, footer at H-14.
+        // Label column reserves cursor space so nothing clips at the
+        // left edge: cursor x=6, label x=16 (3 glyphs end at 40),
+        // plot starts at 44.
+        let top = 16usize;
+        let lane_h = 36usize;
+        let plot_x = 44usize;
+        let plot_w = COLS * 2; // 2 px per column, ends at 252
+        let col_w = 2usize;
         for lane in 0..LANES {
-            let y0 = top + lane * (lane_h + 2);
+            let y0 = top + lane * (lane_h + 3);
             let muted = self.mask >> lane & 1 == 0;
             let label_color = if muted { ui::DIM } else { COLORS[lane] };
             if lane == self.selected {
-                ui::text(2, y0 + lane_h / 2 - 4, ">", ui::ACCENT, 1);
+                ui::text(6, y0 + lane_h / 2 - 9, ">", ui::ACCENT, 1);
             }
-            ui::text(10, y0 + lane_h / 2 - 4, LABELS[lane], label_color, 1);
+            ui::text(16, y0 + lane_h / 2 - 9, LABELS[lane], label_color, 1);
             if muted {
-                ui::text(10, y0 + lane_h / 2 + 6, "MUTE", ui::DIM, 1);
+                ui::text(10, y0 + lane_h / 2 + 1, "MUTE", ui::DIM, 1);
             }
             // lane frame + centre line
             ui::rect(plot_x, y0, plot_w, 1, ui::DIM);
@@ -86,16 +90,18 @@ impl Viz {
                     continue;
                 }
                 // Map midi 24..=96 onto the lane, high notes up.
+                // Bar height capped at 3 px so always-on lanes
+                // (triangle) don't merge into a solid block.
                 let m = midi.clamp(24, 96) as usize;
                 let y = y0 + (96 - m) * (lane_h - 6) / 72 + 2;
-                let h = 2 + (vol as usize).min(15) / 5; // 2..5 px
+                let h = 1 + (vol as usize).min(15) / 6; // 1..3 px
                 let c = if muted { ui::DIM } else { COLORS[lane] };
-                ui::rect(plot_x + col * col_w, y, col_w, h, c);
+                ui::rect(plot_x + col * col_w, y + (3 - h) / 2, col_w, h, c);
             }
         }
         ui::text(
-            8,
-            ui::H - 12,
+            12,
+            ui::H - 14,
             "X view  L lane  Y mute  ^v song",
             ui::DIM,
             1,
@@ -162,7 +168,9 @@ pub fn decode(r: &[u8; 22]) -> [(i16, u8); LANES] {
     if enable & 0x04 != 0 && r[0x08] & 0x7F != 0 {
         let t = ((r[0x0B] as u16 & 0x07) << 8) | r[0x0A] as u16;
         if t >= 2 {
-            out[2] = (pulse_midi(t) - 12, 12);
+            // Triangle has no volume control; display level 9 keeps
+            // its bar in line with the pulse lanes.
+            out[2] = (pulse_midi(t) - 12, 9);
         }
     }
     // Noise: $400C env, $400E period index; pitch is a proxy
