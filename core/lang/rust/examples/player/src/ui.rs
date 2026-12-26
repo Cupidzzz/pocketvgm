@@ -102,8 +102,12 @@ pub fn underflow_count() -> u32 {
 }
 
 fn clear_buffer(base: *mut u16) {
+    clear_buffer_color(base, BG);
+}
+
+fn clear_buffer_color(base: *mut u16, c: u16) {
     for i in 0..W * H {
-        unsafe { base.add(i).write_volatile(BG) };
+        unsafe { base.add(i).write_volatile(c) };
     }
 }
 
@@ -118,8 +122,22 @@ pub fn rect(x: usize, y: usize, w: usize, h: usize, c: u16) {
 
 /// Frame wrappers for the viz view (same double-buffer path as screen()).
 pub fn viz_begin() {
+    viz_begin_bg(BG);
+}
+
+/// Viz frame with a caller-chosen background colour (FamiStudio-style
+/// piano-roll backdrop), avoiding a second full-screen fill.
+pub fn viz_begin_bg(bg: u16) {
     set_viz_active(true);
-    begin_frame();
+    let draw = if DISPLAY_BASE.load(Relaxed) == FB_BASE as usize {
+        FB_BACK
+    } else {
+        FB_BASE
+    };
+    DRAW_BASE.store(draw as usize, Relaxed);
+    VU_L.store(0, Relaxed);
+    VU_R.store(0, Relaxed);
+    clear_buffer_color(draw, bg);
 }
 
 pub fn viz_present() {

@@ -13,8 +13,128 @@ pub const COLS: usize = 104;
 pub const LANES: usize = 5;
 
 pub const LABELS: [&str; LANES] = ["SQ1", "SQ2", "TRI", "NOI", "DMC"];
-/// RGB565 lane colours.
-const COLORS: [u16; LANES] = [0xFBE0, 0x07FF, 0x07E0, 0xF81F, 0xFFE0];
+
+/// FamiStudio-style dark editor palette (RGB565).
+const fn rgb(r: u16, g: u16, b: u16) -> u16 {
+    ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+}
+const FS_BG: u16 = rgb(0x1B, 0x1B, 0x22); // piano-roll backdrop
+const FS_LANE_A: u16 = rgb(0x21, 0x21, 0x2A); // lane band, even
+const FS_LANE_B: u16 = rgb(0x1E, 0x1E, 0x26); // lane band, odd
+const FS_PANEL: u16 = rgb(0x2C, 0x2C, 0x38); // channel panel / toolbar
+const FS_PANEL_SEL: u16 = rgb(0x3D, 0x3D, 0x52); // selected channel panel
+const FS_GRID: u16 = rgb(0x30, 0x30, 0x3E); // beat grid lines
+const FS_GRID_OCT: u16 = rgb(0x42, 0x42, 0x56); // octave lines
+const FS_TEXT: u16 = rgb(0xD8, 0xD8, 0xE2);
+const FS_TEXT_DIM: u16 = rgb(0x7A, 0x7A, 0x8C);
+const FS_PLAYHEAD: u16 = rgb(0xFF, 0xC8, 0x40);
+/// Channel colours, FamiStudio-like hues per 2A03 channel.
+const COLORS: [u16; LANES] = [
+    rgb(0xF5, 0x9E, 0x3C), // SQ1 orange
+    rgb(0x3C, 0xC8, 0xF0), // SQ2 cyan
+    rgb(0x58, 0xD0, 0x68), // TRI green
+    rgb(0xC8, 0x68, 0xE8), // NOI purple
+    rgb(0xF0, 0xD8, 0x48), // DMC yellow
+];
+/// Lighter top-edge / note-head variant per channel.
+const COLORS_HI: [u16; LANES] = [
+    rgb(0xFF, 0xC8, 0x78),
+    rgb(0x90, 0xE4, 0xFF),
+    rgb(0x98, 0xF0, 0xA4),
+    rgb(0xE4, 0xA8, 0xFF),
+    rgb(0xFF, 0xF0, 0x90),
+];
+const MUTED_NOTE: u16 = rgb(0x55, 0x55, 0x66);
+
+/// Layout shared by breakdown and rhythm views.
+const TOP: usize = 18; // first lane y (below toolbar)
+const LANE_H: usize = 38;
+const LANE_GAP: usize = 2;
+const PANEL_W: usize = 42; // left channel panel width
+const PLOT_X: usize = 44; // piano-roll area starts here
+
+fn lane_y(lane: usize) -> usize {
+    TOP + lane * (LANE_H + LANE_GAP)
+}
+
+/// Toolbar header + footer hint bar, editor style.
+fn chrome(title: &str, mode: &str) {
+    ui::rect(0, 0, ui::W, 16, FS_PANEL);
+    ui::rect(0, 16, ui::W, 1, FS_GRID_OCT);
+    ui::rect(4, 4, 8, 8, FS_PLAYHEAD);
+    ui::text(16, 4, mode, FS_TEXT, 1);
+    ui::text(16 + mode.len() * 8 + 8, 4, title, FS_TEXT_DIM, 1);
+    ui::rect(0, ui::H - 16, ui::W, 16, FS_PANEL);
+    ui::rect(0, ui::H - 17, ui::W, 1, FS_GRID_OCT);
+    ui::text(8, ui::H - 12, "X view  L lane  Y mute  ^v song", FS_TEXT_DIM, 1);
+}
+
+/// Left channel panel: colour chip, name, mute dimming +
+/// strikethrough, selected channel highlighted.
+fn channel_panel(viz: &Viz, lane: usize) {
+    let y0 = lane_y(lane);
+    let muted = viz.mask >> lane & 1 == 0;
+    let selected = lane == viz.selected;
+    let bg = if selected { FS_PANEL_SEL } else { FS_PANEL };
+    ui::rect(0, y0, PANEL_W, LANE_H, bg);
+    if selected {
+        ui::rect(0, y0, 3, LANE_H, COLORS[lane]);
+    }
+    // Channel colour chip (grey when muted).
+    let chip = if muted { MUTED_NOTE } else { COLORS[lane] };
+    ui::rect(6, y0 + LANE_H / 2 - 5, 9, 9, chip);
+    ui::rect(6, y0 + LANE_H / 2 - 5, 9, 2, if muted { FS_TEXT_DIM } else { COLORS_HI[lane] });
+    let label_color = if muted { FS_TEXT_DIM } else { FS_TEXT };
+    ui::text(18, y0 + LANE_H / 2 - 4, LABELS[lane], label_color, 1);
+    if muted {
+        // Strikethrough over the name, editor-style disabled channel.
+        ui::rect(18, y0 + LANE_H / 2, 24, 1, FS_TEXT_DIM);
+    }
+}
+
+/// Piano-roll lane backdrop: alternating band, vertical beat grid
+/// every 15 columns, horizontal octave lines (midi % 12 == 0),
+/// centre (midi 60) line brighter.
+fn lane_grid(lane: usize, plot_w: usize, col_px: usize, cols: usize) {
+    let y0 = lane_y(lane);
+    let band = if lane % 2 == 0 { FS_LANE_A } else { FS_LANE_B };
+    ui::rect(PLOT_X, y0, plot_w, LANE_H, band);
+    for c in (0..=cols).step_by(15) {
+        ui::rect(PLOT_X + c * col_px, y0, 1, LANE_H, FS_GRID);
+    }
+    for oct in 0..=6usize {
+        let midi = 24 + oct * 12; // 24,36,...,96
+        let y = pitch_y(y0, midi as i16);
+        let c = if midi == 60 { FS_GRID_OCT } else { FS_GRID };
+        ui::rect(PLOT_X, y, plot_w, 1, c);
+    }
+    ui::rect(PLOT_X, y0 + LANE_H - 1, plot_w, 1, FS_GRID);
+}
+
+/// Y of a midi note's block centre inside a lane (24..=96 range).
+fn pitch_y(y0: usize, midi: i16) -> usize {
+    let m = midi.clamp(24, 96) as usize;
+    y0 + (96 - m) * (LANE_H - 8) / 72 + 4
+}
+
+/// Solid note block with lighter top edge; heads brighter/taller.
+fn note_block(x: usize, y_center: usize, w: usize, lane: usize, vol: u8, is_head: bool, muted: bool) {
+    let h = if is_head {
+        6
+    } else {
+        3 + (vol as usize).min(15) / 6 // 3..5 px
+    };
+    let y = y_center + (6 - h) / 2 - 2;
+    let (body, edge) = if muted {
+        (MUTED_NOTE, FS_TEXT_DIM)
+    } else if is_head {
+        (COLORS_HI[lane], 0xFFFF)
+    } else {
+        (COLORS[lane], COLORS_HI[lane])
+    };
+    ui::rect(x, y, w, h, body);
+    ui::rect(x, y, w, 1, edge);
+}
 
 /// Rhythm mode: audio is delayed 72000 samples (1.5 s @ 48 kHz) in
 /// chipbox (Wishbone 0x58), notes fly right-to-left and cross the
@@ -142,26 +262,16 @@ impl Viz {
     }
 
     pub fn draw_rhythm(&mut self, title: &str) {
-        ui::viz_begin();
-        ui::text(12, 4, "NSF RHYTHM", ui::ACCENT, 1);
-        ui::text(96, 4, title, ui::DIM, 1);
-        let top = 16usize;
-        let lane_h = 36usize;
-        let judge_x = 52usize;
-        let px = 4usize; // px per column; spawn at judge + 45*4 = 232
+        ui::viz_begin_bg(FS_BG);
+        chrome(title, "RHYTHM");
+        let judge_x = 56usize;
+        let px = 4usize; // px per column; spawn at judge + 45*4 = 236
+        let plot_w = ui::W - PLOT_X - 2;
         for lane in 0..LANES {
-            let y0 = top + lane * (lane_h + 3);
+            let y0 = lane_y(lane);
             let muted = self.mask >> lane & 1 == 0;
-            let label_color = if muted { ui::DIM } else { COLORS[lane] };
-            if lane == self.selected {
-                ui::text(6, y0 + lane_h / 2 - 9, ">", ui::ACCENT, 1);
-            }
-            ui::text(16, y0 + lane_h / 2 - 9, LABELS[lane], label_color, 1);
-            if muted {
-                ui::text(10, y0 + lane_h / 2 + 1, "MUTE", ui::DIM, 1);
-            }
-            ui::rect(judge_x, y0, 208, 1, ui::DIM);
-            ui::rect(judge_x, y0 + lane_h - 1, 208, 1, ui::DIM);
+            channel_panel(self, lane);
+            lane_grid(lane, plot_w, px, RHYTHM_TRAVEL_COLS + 4);
             // True note head crossing the judgment line -> hit flash.
             // Re-articulated segments of a hold note are bridged by
             // effective(), so they neither flash nor break the bar;
@@ -172,104 +282,77 @@ impl Viz {
             }
             if self.flash[lane] > 0 {
                 self.flash[lane] -= 1;
-                ui::rect(judge_x - 3, y0 + 1, 7, lane_h - 2, 0xFFFF);
+                ui::rect(judge_x - 3, y0 + 1, 7, LANE_H - 2, 0xFFFF);
             } else if v_now > 0 && !muted {
                 // Hold note on the line: steady dim lane-colour glow.
                 let glow = (COLORS[lane] >> 1) & 0x7BEF;
-                ui::rect(judge_x - 3, y0 + 1, 7, lane_h - 2, glow);
+                ui::rect(judge_x - 3, y0 + 1, 7, LANE_H - 2, glow);
             }
             for age in 0..RHYTHM_TRAVEL_COLS + 4 {
                 let (midi, vol, is_head) = self.effective(lane, age);
                 if midi < 0 || vol == 0 {
                     continue;
                 }
-                let m = midi.clamp(24, 96) as usize;
-                let y = y0 + (96 - m) * (lane_h - 8) / 72 + 3;
-                // Note heads draw taller so hold starts read clearly.
-                let h = if is_head {
-                    7
-                } else {
-                    2 + (vol as usize).min(15) / 4 // 2..5 px
-                };
-                // age 0 = newest (spawn, right); age = TRAVEL = judgment
-                // line; older notes continue left past the line, dimmed.
+                // age 0 = newest (spawn, right); age = TRAVEL =
+                // judgment line; older notes continue left, dimmed.
                 let x = (judge_x as i32
                     + (RHYTHM_TRAVEL_COLS as i32 - age as i32) * px as i32)
                     as usize;
-                let c = if muted || age > RHYTHM_TRAVEL_COLS {
-                    ui::DIM
-                } else {
-                    COLORS[lane]
-                };
-                ui::rect(x, y + (7 - h) / 2 - 1, px, h, c);
+                if x < PLOT_X {
+                    continue;
+                }
+                note_block(
+                    x,
+                    pitch_y(y0, midi),
+                    px,
+                    lane,
+                    vol,
+                    is_head,
+                    muted || age > RHYTHM_TRAVEL_COLS,
+                );
             }
             // Judgment line on top of notes.
-            ui::rect(judge_x, y0, 2, lane_h, ui::ACCENT);
+            ui::rect(judge_x, y0, 2, LANE_H, FS_PLAYHEAD);
         }
-        ui::text(12, ui::H - 14, "X view  L lane  Y mute  ^v song", ui::DIM, 1);
         ui::viz_present();
     }
 
     pub fn draw(&self, title: &str) {
-        ui::viz_begin();
-        ui::text(12, 4, "NSF VIZ", ui::ACCENT, 1);
-        ui::text(76, 4, title, ui::DIM, 1);
-        // Layout: header 4..12, lanes 16..211, footer at H-14.
-        // Label column reserves cursor space so nothing clips at the
-        // left edge: cursor x=6, label x=16 (3 glyphs end at 40),
-        // plot starts at 44.
-        let top = 16usize;
-        let lane_h = 36usize;
-        let plot_x = 44usize;
+        ui::viz_begin_bg(FS_BG);
+        chrome(title, "PIANO ROLL");
         let plot_w = COLS * 2; // 2 px per column, ends at 252
         let col_w = 2usize;
         for lane in 0..LANES {
-            let y0 = top + lane * (lane_h + 3);
+            let y0 = lane_y(lane);
             let muted = self.mask >> lane & 1 == 0;
-            let label_color = if muted { ui::DIM } else { COLORS[lane] };
-            if lane == self.selected {
-                ui::text(6, y0 + lane_h / 2 - 9, ">", ui::ACCENT, 1);
-            }
-            ui::text(16, y0 + lane_h / 2 - 9, LABELS[lane], label_color, 1);
-            if muted {
-                ui::text(10, y0 + lane_h / 2 + 1, "MUTE", ui::DIM, 1);
-            }
-            // lane frame + centre line
-            ui::rect(plot_x, y0, plot_w, 1, ui::DIM);
-            ui::rect(plot_x, y0 + lane_h - 1, plot_w, 1, ui::DIM);
-            ui::rect(plot_x, y0 + lane_h / 2, plot_w, 1, 0x2104);
-            // Newest column at the left edge (next to the labels, where
-            // the eye reads), older columns extending right. Hold
-            // notes are bridged the same way as in rhythm view.
+            channel_panel(self, lane);
+            lane_grid(lane, plot_w, col_w, COLS);
+            // Newest column at the playhead (left edge of the roll,
+            // next to the channel panel), older columns extending
+            // right. Hold notes bridged as in rhythm view.
             for age in 0..COLS {
                 let (midi, vol, is_head) = self.effective(lane, age);
                 if midi < 0 || vol == 0 {
                     continue;
                 }
-                // Map midi 24..=96 onto the lane, high notes up.
-                // Bar height capped at 3 px so always-on lanes
-                // (triangle) don't merge into a solid block; note
-                // heads draw 5 px so hold starts read clearly.
-                let m = midi.clamp(24, 96) as usize;
-                let y = y0 + (96 - m) * (lane_h - 6) / 72 + 2;
-                let h = if is_head {
-                    5
-                } else {
-                    1 + (vol as usize).min(15) / 6 // 1..3 px
-                };
-                let c = if muted { ui::DIM } else { COLORS[lane] };
-                ui::rect(plot_x + age * col_w, y + (5 - h) / 2 - 1, col_w, h, c);
+                note_block(
+                    PLOT_X + age * col_w,
+                    pitch_y(y0, midi),
+                    col_w,
+                    lane,
+                    vol,
+                    is_head,
+                    muted,
+                );
             }
-            // Playhead: newest notes appear just right of this line.
-            ui::rect(plot_x - 2, y0, 1, lane_h, ui::ACCENT);
         }
-        ui::text(
-            12,
-            ui::H - 14,
-            "X view  L lane  Y mute  ^v song",
-            ui::DIM,
-            1,
-        );
+        // Playhead: bright line + triangle marker at the top,
+        // spanning all lanes like an editor cursor.
+        let lanes_h = LANES * (LANE_H + LANE_GAP) - LANE_GAP;
+        ui::rect(PLOT_X - 1, TOP, 2, lanes_h, FS_PLAYHEAD);
+        for i in 0..5usize {
+            ui::rect(PLOT_X - 4 + i, TOP - 1 + i, 9 - 2 * i, 1, FS_PLAYHEAD);
+        }
         ui::viz_present();
     }
 }
