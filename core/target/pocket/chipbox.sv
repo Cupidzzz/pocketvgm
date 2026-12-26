@@ -64,6 +64,10 @@
 //   0x57 R  — viz: реальные уровни каналов APU {DMC,NOI,TRI,SQ2,SQ1} по
 //            4 бита; 0 = канал молчит (счётчики длины/огибающей/линейный
 //            истекли), независимо от содержимого регистров тени
+//   0x58 RW — viz rhythm: [0] задержка аудио 72000 сэмплов (1.5 с @48к)
+//            через кольцо в PSRAM (байт 0x200000, свободно в NSF-режиме),
+//            [1] сброс кольца (flush). Чтение: {fill[17:0], primed, en}.
+//            Пока кольцо не заполнилось на глубину задержки — тишина.
 //
 // Режим GBS (бит 3 регистра 0x2, запуск — бит 2, как NSF): SM83 + GB APU
 // (gbsbox, свой клоковый домен ~4.19 МГц); GBS-данные в том же регионе
@@ -336,6 +340,16 @@ module chipbox #(
   reg dbg_lane = 0;
   reg [7:0] dbg_rd_data = 0;
   reg dbg_rd_valid = 0;
+  // Состояние кольца задержки rhythm (ведётся в always арбитра)
+  reg [16:0] dly_wr_idx = 0;
+  reg [17:0] dly_fill = 0;
+  reg [2:0] dly_op = 0;  // 0 idle, 1 wrL, 2 wrR, 3 rdL, 4 rdR
+  reg dly_wait = 0;
+  reg dly_tick_d = 0;
+  reg dly_flush_d = 0;
+  reg [16:0] dly_cur = 0;
+  reg signed [15:0] dly_cur_l = 0;
+  reg signed [15:0] dly_cur_r = 0;
   // Фетчи CPU из PSRAM: nsf_fetch (6502 NSF/SID), gbs_fetch (SM83 ROM);
   // чтение WB 0x1D, чистка софт-сбросом (в always арбитра)
   reg [15:0] nsf_fetch = 0;
@@ -352,6 +366,21 @@ module chipbox #(
   reg [7:0] viz_shadow[22];
   reg [4:0] viz_chan_en = 5'b11111;
   wire [19:0] apu_viz_levels; // из APU, читается словом 0x57
+  // Rhythm-режим viz: задержка выходного аудио на DLY_SAMPLES сэмплов,
+  // чтобы ноты на экране долетали до линии суждения ровно когда их слышно.
+  // Кольцо стерео-сэмплов в PSRAM: 131072 сэмпла по 2 слова с байта
+  // 0x200000 (в NSF-режиме регион свободен; OKIM живёт там только в
+  // аркадном варианте, где задержку никто не включает).
+  localparam [16:0] DLY_SAMPLES = 17'd72000;  // 1.5 с при 48 кГц
+  localparam [21:0] DLY_BASE_WORD = 22'h10_0000;  // байт 0x200000
+  reg dly_en = 0;
+  reg dly_flush_t = 0;
+  reg dly_tick_t = 0;
+  reg signed [15:0] dly_in_l = 0;
+  reg signed [15:0] dly_in_r = 0;
+  reg signed [15:0] dly_out_l = 0;
+  reg signed [15:0] dly_out_r = 0;
+  reg dly_primed = 0;
   // VRC6 (контрол бит 7): экспаншен-чипы NSF, записи $9xxx-$Bxxx от 6502
   reg vrc6_en = 0;
   reg vrc6_wr = 0;
@@ -787,10 +816,48 @@ module chipbox #(
     end
 `endif
 
+    // Кольцо задержки rhythm: по тогглу сэмпла из микса ставим 4 операции
+    // PSRAM (wrL, wrR, rdL, rdR) в хвост арбитра. Сэмпл-период 48 кГц —
+    // ~1190 тактов, операции занимают десятки, CPU-фетчи не голодают.
+    if (dly_flush_t != dly_flush_d) begin
+      dly_flush_d <= dly_flush_t;
+      dly_wr_idx <= 0;
+      dly_fill <= 0;
+      dly_primed <= 0;
+      dly_out_l <= 0;
+      dly_out_r <= 0;
+      dly_op <= 0;
+      dly_wait <= 0;
+    end else begin
+      if (mem_rdata_valid && dly_wait) begin
+        dly_wait <= 0;
+        if (dly_op == 3'd3) begin
+          dly_out_l <= mem_rdata;
+          dly_op <= 3'd4;
+        end else if (dly_op == 3'd4) begin
+          dly_out_r <= mem_rdata;
+          dly_op <= 3'd0;
+        end
+      end
+      if (dly_tick_t != dly_tick_d) begin
+        dly_tick_d <= dly_tick_t;
+        if (dly_en && dly_op == 3'd0) begin
+          dly_cur <= dly_wr_idx;
+          dly_cur_l <= dly_in_l;
+          dly_cur_r <= dly_in_r;
+          dly_wr_idx <= dly_wr_idx + 17'd1;
+          dly_op <= 3'd1;
+          if (dly_fill < {1'b0, DLY_SAMPLES}) dly_fill <= dly_fill + 18'd1;
+          else dly_primed <= 1;
+        end
+      end
+    end
+
     // Арбитр внешней памяти:
     // ROM SegaPCM > DMC > CPU NSF > ADPCM-поток > записи секвенсора > загрузка
     if (!mem_busy && !mem_rd && !mem_wr
         && !dmc_wait_data && !nsf_inflight && !gbs_wait_data && !dbg_wait
+        && !dly_wait
 `ifdef M4_HAS_HOME
         && !rf5c_wait
 `endif
@@ -875,6 +942,26 @@ module chipbox #(
         mem_wbe <= 2'b11;
         up_addr <= up_addr + 23'd2;
         up_pending <= 0;
+      end else if (dly_op == 3'd1) begin
+        mem_wr <= 1;
+        mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur, 1'b0};
+        mem_wdata <= dly_cur_l;
+        mem_wbe <= 2'b11;
+        dly_op <= 3'd2;
+      end else if (dly_op == 3'd2) begin
+        mem_wr <= 1;
+        mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur, 1'b1};
+        mem_wdata <= dly_cur_r;
+        mem_wbe <= 2'b11;
+        dly_op <= dly_primed ? 3'd3 : 3'd0;
+      end else if (dly_op == 3'd3) begin
+        mem_rd <= 1;
+        mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur - DLY_SAMPLES, 1'b0};
+        dly_wait <= 1;
+      end else if (dly_op == 3'd4) begin
+        mem_rd <= 1;
+        mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur - DLY_SAMPLES, 1'b1};
+        dly_wait <= 1;
       end
     end
 
@@ -927,6 +1014,8 @@ module chipbox #(
             if (data_write[0]) begin
               wr_ptr <= 0;
               viz_chan_en <= 5'b11111;
+              dly_en <= 0;
+              dly_flush_t <= ~dly_flush_t;
             end
           end
           5'h12: sid_phase_inc <= data_write;
@@ -1021,6 +1110,11 @@ module chipbox #(
             end
           end
           7'h56: viz_chan_en <= data_write[4:0];
+          7'h58: begin
+            dly_en <= data_write[0];
+            if (data_write[1] || data_write[0] != dly_en)
+              dly_flush_t <= ~dly_flush_t;
+          end
           7'h41: begin
             for (int i = 0; i < 4; i++) begin
               if (data_write[i]) sleep_result_t[i] <= ~sleep_result_t[i];
@@ -1097,6 +1191,7 @@ module chipbox #(
           7'h55: data_read <= {16'b0, viz_shadow[21], viz_shadow[20]};
           7'h56: data_read <= {27'b0, viz_chan_en};
           7'h57: data_read <= {12'b0, apu_viz_levels};
+          7'h58: data_read <= {12'b0, dly_fill, dly_primed, dly_en};
           7'h41: data_read <= {30'b0, sleep_req_t};
 `ifdef M4_HAS_SPC
           7'h42: data_read <= {15'b0, spc_load_addr};
@@ -3045,19 +3140,37 @@ module chipbox #(
         // застоявшееся состояние и не даёт длинного переходного щелчка.
         pce_lp_l <= pce_next_l;
         pce_lp_r <= pce_next_r;
-        chip_left  <= out_mode == 2'd1 ? mono_of(out_pre_l, out_pre_r)
+        dly_in_l <= out_mode == 2'd1 ? mono_of(out_pre_l, out_pre_r)
+                  : out_mode == 2'd2 ? narrow_of(out_pre_l, out_pre_r)
+                  : out_pre_l;
+        dly_in_r <= out_mode == 2'd1 ? mono_of(out_pre_l, out_pre_r)
+                  : out_mode == 2'd2 ? narrow_of(out_pre_r, out_pre_l)
+                  : out_pre_r;
+        dly_tick_t <= ~dly_tick_t;
+        chip_left  <= !dly_en ? (out_mode == 2'd1 ? mono_of(out_pre_l, out_pre_r)
                     : out_mode == 2'd2 ? narrow_of(out_pre_l, out_pre_r)
-                    : out_pre_l;
-        chip_right <= out_mode == 2'd1 ? mono_of(out_pre_l, out_pre_r)
+                    : out_pre_l)
+                    : dly_primed ? dly_out_l : 16'sd0;
+        chip_right <= !dly_en ? (out_mode == 2'd1 ? mono_of(out_pre_l, out_pre_r)
                     : out_mode == 2'd2 ? narrow_of(out_pre_r, out_pre_l)
-                    : out_pre_r;
+                    : out_pre_r)
+                    : dly_primed ? dly_out_r : 16'sd0;
 `else
-        chip_left  <= out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
+        dly_in_l <= out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
+                  : out_mode == 2'd2 ? narrow_of(sat16(avg_l), sat16(avg_r))
+                  : sat16(avg_l);
+        dly_in_r <= out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
+                  : out_mode == 2'd2 ? narrow_of(sat16(avg_r), sat16(avg_l))
+                  : sat16(avg_r);
+        dly_tick_t <= ~dly_tick_t;
+        chip_left  <= !dly_en ? (out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
                     : out_mode == 2'd2 ? narrow_of(sat16(avg_l), sat16(avg_r))
-                    : sat16(avg_l);
-        chip_right <= out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
+                    : sat16(avg_l))
+                    : dly_primed ? dly_out_l : 16'sd0;
+        chip_right <= !dly_en ? (out_mode == 2'd1 ? mono_of(sat16(avg_l), sat16(avg_r))
                     : out_mode == 2'd2 ? narrow_of(sat16(avg_r), sat16(avg_l))
-                    : sat16(avg_r);
+                    : sat16(avg_r))
+                    : dly_primed ? dly_out_r : 16'sd0;
 `endif
         chip_sample_toggle <= ~chip_sample_toggle;
       end

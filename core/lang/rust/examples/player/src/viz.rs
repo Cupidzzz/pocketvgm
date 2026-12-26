@@ -16,8 +16,16 @@ pub const LABELS: [&str; LANES] = ["SQ1", "SQ2", "TRI", "NOI", "DMC"];
 /// RGB565 lane colours.
 const COLORS: [u16; LANES] = [0xFBE0, 0x07FF, 0x07E0, 0xF81F, 0xFFE0];
 
+/// Rhythm mode: audio is delayed 72000 samples (1.5 s @ 48 kHz) in
+/// chipbox (Wishbone 0x58), notes fly right-to-left and cross the
+/// judgment line when heard. Travel = 45 columns at 30 Hz = 1.5 s.
+/// Keep in sync with DLY_SAMPLES in chipbox.sv.
+pub const RHYTHM_TRAVEL_COLS: usize = 45;
+
 pub struct Viz {
     pub on: bool,
+    pub rhythm: bool,
+    flash: [u8; LANES],
     pub selected: usize,
     /// Channel enable mask, bit per lane (1 = audible), mirrors
     /// chipbox register 0x56.
@@ -31,6 +39,8 @@ impl Viz {
     pub fn new() -> Viz {
         Viz {
             on: false,
+            rhythm: false,
+            flash: [0; LANES],
             selected: 0,
             mask: 0x1F,
             hist: [[(-1, 0); COLS]; LANES],
@@ -50,6 +60,70 @@ impl Viz {
             self.hist[lane][self.head] = notes[lane];
         }
         self.head = (self.head + 1) % COLS;
+    }
+
+    fn at_age(&self, lane: usize, age: usize) -> (i16, u8) {
+        // head points at the next write slot; age 0 = newest sample.
+        let idx = (self.head + COLS - 1 - age % COLS) % COLS;
+        self.hist[lane][idx]
+    }
+
+    pub fn draw_rhythm(&mut self, title: &str) {
+        ui::viz_begin();
+        ui::text(12, 4, "NSF RHYTHM", ui::ACCENT, 1);
+        ui::text(96, 4, title, ui::DIM, 1);
+        let top = 16usize;
+        let lane_h = 36usize;
+        let judge_x = 52usize;
+        let px = 4usize; // px per column; spawn at judge + 45*4 = 232
+        for lane in 0..LANES {
+            let y0 = top + lane * (lane_h + 3);
+            let muted = self.mask >> lane & 1 == 0;
+            let label_color = if muted { ui::DIM } else { COLORS[lane] };
+            if lane == self.selected {
+                ui::text(6, y0 + lane_h / 2 - 9, ">", ui::ACCENT, 1);
+            }
+            ui::text(16, y0 + lane_h / 2 - 9, LABELS[lane], label_color, 1);
+            if muted {
+                ui::text(10, y0 + lane_h / 2 + 1, "MUTE", ui::DIM, 1);
+            }
+            ui::rect(judge_x, y0, 208, 1, ui::DIM);
+            ui::rect(judge_x, y0 + lane_h - 1, 208, 1, ui::DIM);
+            // Onset crossing the judgment line this tick -> hit flash.
+            let (m_now, v_now) = self.at_age(lane, RHYTHM_TRAVEL_COLS);
+            let (m_prev, v_prev) = self.at_age(lane, RHYTHM_TRAVEL_COLS + 1);
+            if v_now > 0 && (v_prev == 0 || m_prev != m_now) {
+                self.flash[lane] = 6;
+            }
+            if self.flash[lane] > 0 {
+                self.flash[lane] -= 1;
+                ui::rect(judge_x - 3, y0 + 1, 7, lane_h - 2, 0xFFFF);
+            }
+            for age in 0..RHYTHM_TRAVEL_COLS + 4 {
+                let (midi, vol) = self.at_age(lane, age);
+                if midi < 0 || vol == 0 {
+                    continue;
+                }
+                let m = midi.clamp(24, 96) as usize;
+                let y = y0 + (96 - m) * (lane_h - 8) / 72 + 3;
+                let h = 2 + (vol as usize).min(15) / 4; // 2..5 px
+                // age 0 = newest (spawn, right); age = TRAVEL = judgment
+                // line; older notes continue left past the line, dimmed.
+                let x = (judge_x as i32
+                    + (RHYTHM_TRAVEL_COLS as i32 - age as i32) * px as i32)
+                    as usize;
+                let c = if muted || age > RHYTHM_TRAVEL_COLS {
+                    ui::DIM
+                } else {
+                    COLORS[lane]
+                };
+                ui::rect(x, y + (5 - h) / 2, px, h, c);
+            }
+            // Judgment line on top of notes.
+            ui::rect(judge_x, y0, 2, lane_h, ui::ACCENT);
+        }
+        ui::text(12, ui::H - 14, "X view  L lane  Y mute  ^v song", ui::DIM, 1);
+        ui::viz_present();
     }
 
     pub fn draw(&self, title: &str) {

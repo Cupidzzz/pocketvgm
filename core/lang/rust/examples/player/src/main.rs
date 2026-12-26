@@ -1350,17 +1350,32 @@ fn song_loop(
     let mut vu_last = 0u32;
     let mut viz = viz::Viz::new();
     let mut viz_last = 0u32;
+    chipbox_write(0x58, 0); // rhythm audio delay off unless enabled below
     loop {
         vu_tick(&mut vu_last);
         let edge = b.take();
         if viz_enabled && edge & BTN_X != 0 {
-            viz.on = !viz.on;
+            // Cycle: normal -> breakdown -> rhythm -> normal.
+            // Rhythm delays audio 1.5 s (chipbox 0x58) so notes reach
+            // the judgment line when heard; entering/leaving flushes
+            // the delay ring (brief silence while it primes).
+            if !viz.on {
+                viz.on = true;
+                viz.rhythm = false;
+                chipbox_write(0x58, 0);
+            } else if !viz.rhythm {
+                viz.rhythm = true;
+                chipbox_write(0x58, 0b11); // enable + flush
+            } else {
+                viz.on = false;
+                viz.rhythm = false;
+                chipbox_write(0x58, 0b10); // disable + flush
+                draw(song);
+                shown_s = u32::MAX;
+            }
             if viz.on {
                 viz.clear_history();
                 viz_last = u32::MAX; // sample+draw immediately, no tick wait
-            } else {
-                draw(song);
-                shown_s = u32::MAX;
             }
         } else if viz_enabled && viz.on && edge & BTN_L != 0 {
             viz.selected = (viz.selected + 1) % viz::LANES;
@@ -1371,12 +1386,14 @@ fn song_loop(
             song = if song + 1 >= num_songs { 0 } else { song + 1 };
             start_song(song);
             viz.clear_history();
+            if viz.rhythm { chipbox_write(0x58, 0b11); }
             viz_last = u32::MAX;
             if !viz.on { draw(song); }
         } else if edge & BTN_UP != 0 {
             song = if song == 0 { num_songs.saturating_sub(1) } else { song - 1 };
             start_song(song);
             viz.clear_history();
+            if viz.rhythm { chipbox_write(0x58, 0b11); }
             viz_last = u32::MAX;
             if !viz.on { draw(song); }
         } else if edge & BTN_RIGHT != 0 {
@@ -1384,7 +1401,10 @@ fn song_loop(
         } else if edge & BTN_LEFT != 0 {
             return Ctl::Prev;
         } else if edge & (BTN_A | BTN_B) != 0 {
-            match hold(&mut b, mode, edge & BTN_B != 0, pl) {
+            if viz.rhythm { chipbox_write(0x58, 0b11); }
+            let held = hold(&mut b, mode, edge & BTN_B != 0, pl);
+            if viz.rhythm { chipbox_write(0x58, 0b11); viz.clear_history(); }
+            match held {
                 Some(Ctl::Restart) => {
                     start_song(song); // текущая подпесня заново
                     draw(song);
@@ -1432,6 +1452,7 @@ fn song_loop(
             song += 1;
             start_song(song);
             viz.clear_history();
+            if viz.rhythm { chipbox_write(0x58, 0b11); }
             viz_last = u32::MAX;
             if !viz.on { draw(song); }
             shown_s = u32::MAX;
@@ -1451,7 +1472,11 @@ fn song_loop(
                     }
                 }
                 viz.sample(&regs, chipbox_read(0x57));
-                viz.draw("2A03");
+                if viz.rhythm {
+                    viz.draw_rhythm("2A03");
+                } else {
+                    viz.draw("2A03");
+                }
             }
         }
         for _ in 0..20_000 {
