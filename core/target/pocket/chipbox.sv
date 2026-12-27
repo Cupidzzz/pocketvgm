@@ -1233,6 +1233,7 @@ module chipbox #(
           7'h56: data_read <= {27'b0, viz_chan_en};
           7'h57: data_read <= {12'b0, apu_viz_levels};
           7'h58: data_read <= {12'b0, dly_fill, dly_primed, dly_en};
+`ifdef M4_HAS_HOME
           7'h59: data_read <= {19'b0, viz_exp_en};
           7'h5A: data_read <= {viz_exp_peak[7], viz_exp_peak[6], viz_exp_peak[5], viz_exp_peak[4],
                               viz_exp_peak[3], viz_exp_peak[2], viz_exp_peak[1], viz_exp_peak[0]};
@@ -1249,6 +1250,7 @@ module chipbox #(
           7'h64: data_read <= {viz_exp_shadow[35], viz_exp_shadow[34], viz_exp_shadow[33], viz_exp_shadow[32]};
           7'h65: data_read <= {viz_exp_shadow[39], viz_exp_shadow[38], viz_exp_shadow[37], viz_exp_shadow[36]};
           7'h66: data_read <= {viz_exp_shadow[43], viz_exp_shadow[42], viz_exp_shadow[41], viz_exp_shadow[40]};
+`endif
           7'h41: data_read <= {30'b0, sleep_req_t};
 `ifdef M4_HAS_SPC
           7'h42: data_read <= {15'b0, spc_load_addr};
@@ -2597,10 +2599,14 @@ module chipbox #(
 
   // Сумма каналов AY с viz-маской 5B (биты 4-6 регистра 0x59);
   // при всех включённых каналах равна ay_sound.
+`ifdef M4_HAS_HOME
   wire [9:0] ay_gated = viz_exp_en[6:4] == 3'b111 ? ay_sound
                       : (viz_exp_en[4] ? {2'b0, ay_a} : 10'd0)
                       + (viz_exp_en[5] ? {2'b0, ay_b} : 10'd0)
                       + (viz_exp_en[6] ? {2'b0, ay_c} : 10'd0);
+`else
+  wire [9:0] ay_gated = ay_sound;
+`endif
   wire signed [16:0] ay_wide = {2'b00, ay_gated, 5'b00000};
 `ifdef M4_HAS_ARCADE
   wire signed [15:0] adpcm_wide = {adpcm_sound, 4'b0000};
