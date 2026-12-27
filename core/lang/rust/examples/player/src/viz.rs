@@ -205,7 +205,16 @@ fn channel_panel(viz: &Viz, lane: usize, h: usize) {
         ui::rect(6, chip_y, 9, 2, if muted { FS_TEXT_DIM } else { COLORS_HI[kind] });
     }
     let label_color = if muted { FS_TEXT_DIM } else { FS_TEXT };
-    ui::text(label_x, y0 + h / 2 - 4, LABELS[kind], label_color, 1);
+    // N163 lanes are labelled by their order among the active
+    // channels (N61..), not by hardware slot: a 4-channel game
+    // uses slots 4-7 but its lanes read N61-N64.
+    let label = if kind >= 21 {
+        let order = lane - (viz.lane_count - viz.n163_count);
+        LABELS[21 + order]
+    } else {
+        LABELS[kind]
+    };
+    ui::text(label_x, y0 + h / 2 - 4, label, label_color, 1);
     if muted {
         // Strikethrough over the name, editor-style disabled channel.
         ui::rect(label_x, y0 + h / 2, 24, 1, FS_TEXT_DIM);
@@ -275,170 +284,41 @@ fn note_block(
     }
 }
 
-/// Pitch-name labels on note blocks (C5, F#4, ...; sharp notation,
-/// midi 60 = C4, FamiStudio convention). Melodic lanes only: NOI,
-/// DMC and MMC5 PCM have no melody pitch and stay clean.
-/// Thresholds, chosen for the 8x8 font and layout A compression:
-/// - lane height >= 12 px (up to 13 lanes, e.g. N163 x8): label
-///   inside the block, anchored at the note head, only when the
-///   note run is at least label width + 2 px long (breakdown
-///   2 px/col: naturals need 9 cols, sharps 13; rhythm 4 px/col:
-///   5 / 7 cols). Short notes and arpeggios stay unlabelled.
-/// - lane height 9..=11 px (14-17 lanes): no in-block labels;
-///   the currently sounding pitch is shown at the playhead /
-///   judgment line instead.
-/// - lane height < 9 px (18+ lanes): no labels; 8 px text would
-///   spill into neighbouring lanes.
-const LABEL_MIN_LANE_H: usize = 12;
-const LABEL_FALLBACK_MIN_H: usize = 9;
-
-fn melodic(kind: usize) -> bool {
-    !matches!(kind, 3 | 4 | 20) // NOI, DMC, MMC5 PCM
-}
-
-/// "C4" / "F#4" for a midi note; returns (bytes, len).
-fn pitch_name(midi: i16) -> ([u8; 3], usize) {
-    const NAMES: [&[u8]; 12] = [
-        b"C", b"C#", b"D", b"D#", b"E", b"F", b"F#", b"G", b"G#", b"A",
-        b"A#", b"B",
-    ];
-    let m = midi.clamp(12, 119) as usize;
-    let name = NAMES[m % 12];
-    let octave = (m / 12 - 1) as u8; // 0..=8 for midi 12..=119
-    let mut buf = [0u8; 3];
-    buf[..name.len()].copy_from_slice(name);
-    buf[name.len()] = b'0' + octave;
-    (buf, name.len() + 1)
-}
-
-/// In-block label decision: melodic lane, tall enough, and the
-/// note run (in px) fits the label with 2 px to spare.
-fn label_fits(kind: usize, lane_h_px: usize, run_px: usize, midi: i16) -> bool {
-    if !melodic(kind) || lane_h_px < LABEL_MIN_LANE_H {
-        return false;
-    }
-    let (_, len) = pitch_name(midi);
-    run_px >= len * 8 + 2
-}
-
-/// Compressed-lane fallback: current pitch at the playhead.
-fn label_fallback(lane_h_px: usize) -> bool {
-    (LABEL_FALLBACK_MIN_H..LABEL_MIN_LANE_H).contains(&lane_h_px)
-}
-
-fn draw_pitch_text(x: usize, y: usize, midi: i16, muted: bool) {
-    let (buf, len) = pitch_name(midi);
-    let s = core::str::from_utf8(&buf[..len]).unwrap_or("");
-    // Dark shadow first so white text reads on bright blocks.
-    ui::text(x + 1, y + 1, s, rgb(0x10, 0x10, 0x16), 1);
-    ui::text(x, y, s, if muted { FS_TEXT_DIM } else { 0xFFFF }, 1);
-}
-
-impl Viz {
-    /// Second pass over one lane: pitch labels on note runs.
-    /// `x_of_age` geometry differs per view: breakdown columns go
-    /// right with age (newest at the playhead, head at the right
-    /// end of a run), rhythm columns go left with age (head is the
-    /// leading/left end). `cols`/`px` describe the column grid;
-    /// `head_right` picks the anchor end. Runs merge +-1 semitone
-    /// (vibrato) and label with the head pitch.
-    fn draw_lane_labels(
-        &self,
-        lane: usize,
-        h: usize,
-        cols: usize,
-        px: usize,
-        x_base: i32,
-        x_dir: i32,
-        head_right: bool,
-    ) {
-        let kind = self.lanes[lane] as usize;
-        if !melodic(kind) || h < LABEL_MIN_LANE_H {
-            return;
-        }
-        let y0 = lane_y(lane, h);
-        let muted = self.mask >> lane & 1 == 0;
-        let mut age = 0usize;
-        while age < cols {
-            let (midi, vol, _) = self.effective(lane, age);
-            if midi < 0 || vol == 0 {
-                age += 1;
-                continue;
-            }
-            // Extend the run over contiguous sounding columns at
-            // (nearly) the same pitch.
-            let start = age;
-            let mut run_midi = midi;
-            age += 1;
-            while age < cols {
-                let (m, v, _) = self.effective(lane, age);
-                if v == 0 || m < 0 || (m - run_midi).abs() > 1 {
-                    break;
-                }
-                run_midi = m; // oldest column so far = towards head
-                age += 1;
-            }
-            let run_cols = age - start;
-            if !label_fits(kind, h, run_cols * px, run_midi) {
-                continue;
-            }
-            let (_, len) = pitch_name(run_midi);
-            let label_w = (len * 8) as i32;
-            // Column left edges: x(age) = x_base + x_dir*age*px.
-            let x_new = x_base + x_dir * start as i32 * px as i32;
-            let x_old = x_base + x_dir * (age - 1) as i32 * px as i32;
-            let span_l = x_new.min(x_old);
-            let span_r = x_new.max(x_old) + px as i32;
-            let x = if head_right {
-                span_r - label_w - 1 // anchored at head (right end)
-            } else {
-                span_l + 1 // anchored at head (left/leading end)
-            };
-            if x < PLOT_X as i32 || x + label_w > ui::W as i32 - 2 {
-                continue;
-            }
-            let cy = pitch_y(y0, h, run_midi);
-            let y = cy.saturating_sub(4).clamp(y0, y0 + h - 8);
-            draw_pitch_text(x as usize, y, run_midi, muted);
-        }
-    }
-
-    /// Compressed lanes: current sounding pitch at the playhead
-    /// (breakdown, age 0) or judgment line (rhythm, age = travel).
-    fn draw_current_pitch(&self, lane: usize, h: usize, age: usize, x: usize) {
-        let kind = self.lanes[lane] as usize;
-        if !melodic(kind) || !label_fallback(h) {
-            return;
-        }
-        let (midi, vol, _) = self.effective(lane, age);
-        if midi < 0 || vol == 0 {
-            return;
-        }
-        let y0 = lane_y(lane, h);
-        let (_, len) = pitch_name(midi);
-        let cy = pitch_y(y0, h, midi);
-        let y = cy.saturating_sub(4).clamp(y0, y0 + h - 8);
-        ui::rect(x, y, len * 8 + 2, 8, FS_PANEL);
-        let muted = self.mask >> lane & 1 == 0;
-        draw_pitch_text(x + 1, y, midi, muted);
-    }
-}
-
 /// Rhythm mode: audio is delayed 72000 samples (1.5 s @ 48 kHz) in
 /// chipbox (Wishbone 0x58), notes fly right-to-left and cross the
 /// judgment line when heard. Travel = 45 columns at 30 Hz = 1.5 s.
 /// Keep in sync with DLY_SAMPLES in chipbox.sv.
 pub const RHYTHM_TRAVEL_COLS: usize = 45;
 
-/// Hold-note bridging: NSF drivers often re-articulate a long note
-/// every beat (length/envelope reload), so the real level briefly
-/// drops between segments of the same pitch. Silent gaps up to this
-/// many columns (~130 ms at 30 Hz) between same-pitch segments
-/// (+-1 semitone, to tolerate vibrato) are bridged into one hold
-/// bar, and only the first segment head counts as an onset for the
-/// judgment flash. Longer gaps or pitch changes are real note heads.
-const BRIDGE_GAP: usize = 4;
+/// Note segmentation: beat pulses vs re-articulated holds.
+///
+/// Columns are ~33 ms (30 Hz) and expansion levels are peak-since-
+/// last-read, so a gated beat pulse (e.g. Megami Tensei II N163:
+/// envelope 6,6,6,4,2,0 over 6 frames, verified offline against
+/// the NSF) often leaves no silent column at all, and a 7-frame
+/// gate gap leaves only ~3. Bridging every short same-pitch gap
+/// (the old BRIDGE_GAP = 4) therefore drew beat-by-beat pulses as
+/// one long bar. The rules below split on real articulation
+/// evidence while still bridging a true hold whose driver reloads
+/// length/envelope with a brief level drop:
+/// - silent gap >= 3 cols (~100 ms of true silence): separate
+///   notes, never bridged;
+/// - silent gap of 1-2 cols: bridged only for a sustained hold
+///   (segment longer than 6 cols whose level had not decayed to
+///   <= 60% of its peak before the gap); a short segment or a
+///   decayed envelope before the gap is a gated pulse: split;
+/// - no silent column: a decay dip (level falls over >= 2 cols to
+///   <= 2/3 of the segment peak) followed by an attack rise of
+///   >= 1.5x the dip back to >= 80% of the peak is a retrigger:
+///   the dip column is notched out as the gap and the attack is a
+///   new head. A gradual swell fails the attack-vs-peak test and
+///   stays one note; constant-volume holds have no dip.
+/// Pitch tolerance +-1 semitone throughout (vibrato).
+const BRIDGE_GAP: usize = 2;
 const BRIDGE_PITCH_TOL: i16 = 1;
+/// Segment length (cols) at or below which a following brief gap
+/// is a gated pulse, not a hold reload (~200 ms).
+const PULSE_SEG_MAX: usize = 6;
 
 pub struct Viz {
     pub on: bool,
@@ -793,38 +673,123 @@ impl Viz {
         self.hist[lane][idx]
     }
 
-    /// Nearest sounding column strictly older than `age`, searching
-    /// up to BRIDGE_GAP + 1 columns back. Returns (distance, midi).
-    fn older_sounding(&self, lane: usize, age: usize) -> Option<(usize, i16)> {
-        for d in 1..=BRIDGE_GAP + 1 {
-            if age + d >= COLS {
-                break; // do not wrap the ring into the newest samples
+    /// Segment ending at `age` (a sounding column): scan older
+    /// while sounding at (nearly) the same pitch, up to 24 cols.
+    /// Returns (peak volume, run length, volume at `age`).
+    fn segment(&self, lane: usize, age: usize) -> (u8, usize, u8) {
+        let (midi, vol) = self.at_age(lane, age);
+        let mut peak = vol;
+        let mut run = 0usize;
+        while run < 24 && age + run < COLS {
+            let (m, v) = self.at_age(lane, age + run);
+            if v == 0 || m < 0 || (m - midi).abs() > BRIDGE_PITCH_TOL {
+                break;
             }
-            let (m, v) = self.at_age(lane, age + d);
-            if v > 0 && m >= 0 {
-                return Some((d, m));
+            peak = peak.max(v);
+            run += 1;
+        }
+        (peak, run, vol)
+    }
+
+    /// Is the sounding column at `age` the decay dip just before a
+    /// same-pitch retrigger attack (see segmentation rules above)?
+    fn is_dip(&self, lane: usize, age: usize) -> bool {
+        let (midi, vol) = self.at_age(lane, age);
+        if vol == 0 || midi < 0 || age == 0 || age + 2 >= COLS {
+            return false;
+        }
+        // Attack: next newer column, allowing a two-column rise.
+        let (m1, v1) = self.at_age(lane, age - 1);
+        if v1 == 0 || (m1 - midi).abs() > BRIDGE_PITCH_TOL {
+            return false;
+        }
+        let mut attack = v1;
+        if age >= 2 {
+            let (m2, v2) = self.at_age(lane, age - 2);
+            if v2 > 0 && (m2 - midi).abs() <= BRIDGE_PITCH_TOL {
+                attack = attack.max(v2);
             }
         }
-        None
+        // Decay run into the dip: two older columns, non-increasing
+        // towards it, same pitch (guards tremolo alternation).
+        let (ma, va) = self.at_age(lane, age + 1);
+        let (mb, vb) = self.at_age(lane, age + 2);
+        if va == 0 || vb == 0 || vb < va || va < vol
+            || (ma - midi).abs() > BRIDGE_PITCH_TOL
+            || (mb - midi).abs() > BRIDGE_PITCH_TOL
+        {
+            return false;
+        }
+        let (peak, _, _) = self.segment(lane, age);
+        vol as u16 * 3 <= attack as u16 * 2 // attack >= 1.5x dip
+            && vol as u16 * 3 <= peak as u16 * 2 // dip <= 2/3 peak
+            && attack as u16 * 5 >= peak as u16 * 4 // back to >= 80%
+    }
+
+    /// Does a silent gap split two same-pitch segments, or is it a
+    /// hold reload to bridge? `older_age` is the first sounding
+    /// column on the older side of the gap.
+    fn gap_splits(
+        &self,
+        lane: usize,
+        older_age: usize,
+        gap_len: usize,
+        attack_vol: u8,
+    ) -> bool {
+        if gap_len > BRIDGE_GAP {
+            return true; // >= ~100 ms of true silence
+        }
+        let (peak, run, last) = self.segment(lane, older_age);
+        if run <= PULSE_SEG_MAX {
+            return true; // short gated pulse segment
+        }
+        // Envelope had decayed before the gap and the next segment
+        // attacks back at or above the pre-gap level: gated pulse.
+        last as u16 * 5 <= peak as u16 * 3 && attack_vol >= last
     }
 
     /// Effective column for drawing: (midi, volume, is_head).
-    /// Silent columns inside a short same-pitch gap are bridged
-    /// (see BRIDGE_GAP) so re-articulated long notes draw as one
-    /// continuous hold bar. is_head marks a true note head: no
-    /// same-pitch sounding column within bridging distance before
-    /// it (older side), i.e. first onset after silence, after a
-    /// long gap, or at a pitch change.
+    /// Silent columns inside a bridged hold gap are filled; the
+    /// decay-dip column before a retrigger is notched out so beat
+    /// pulses draw as separate blocks with a visible gap. is_head
+    /// marks a true note head (first onset, pitch change, split
+    /// gap, or dip-retrigger attack) for the judgment flash.
     fn effective(&self, lane: usize, age: usize) -> (i16, u8, bool) {
         let (midi, vol) = self.at_age(lane, age);
         if vol > 0 && midi >= 0 {
-            let is_head = match self.older_sounding(lane, age) {
-                Some((_, older_m)) => (older_m - midi).abs() > BRIDGE_PITCH_TOL,
-                None => true,
+            if self.is_dip(lane, age) {
+                return (-1, 0, false);
+            }
+            let is_head = if age + 1 >= COLS {
+                true
+            } else {
+                let (mo, vo) = self.at_age(lane, age + 1);
+                if vo > 0 && mo >= 0 {
+                    // Adjacent older column sounding.
+                    (mo - midi).abs() > BRIDGE_PITCH_TOL
+                        || self.is_dip(lane, age + 1)
+                } else {
+                    // Silent gap on the older side: find the next
+                    // sounding column (gap >= 3 splits regardless,
+                    // so searching 4 deep is enough to decide).
+                    let mut head = true;
+                    for d in 2..=BRIDGE_GAP + 2 {
+                        if age + d >= COLS {
+                            break;
+                        }
+                        let (m, v) = self.at_age(lane, age + d);
+                        if v > 0 && m >= 0 {
+                            head = (m - midi).abs() > BRIDGE_PITCH_TOL
+                                || self.gap_splits(lane, age + d, d - 1, vol);
+                            break;
+                        }
+                    }
+                    head
+                }
             };
             return (midi, vol, is_head);
         }
-        // Silent: bridge if same-pitch segments flank a short gap.
+        // Silent: bridge only a brief same-pitch hold gap.
         let mut newer: Option<(usize, i16, u8)> = None;
         for d in 1..=BRIDGE_GAP + 1 {
             if age < d {
@@ -836,20 +801,24 @@ impl Viz {
                 break;
             }
         }
-        let mut older: Option<(usize, i16, u8)> = None;
+        let mut older: Option<(usize, i16)> = None;
         for d in 1..=BRIDGE_GAP + 1 {
             if age + d >= COLS {
                 break;
             }
             let (m, v) = self.at_age(lane, age + d);
             if v > 0 && m >= 0 {
-                older = Some((d, m, v));
+                older = Some((d, m));
                 break;
             }
         }
-        if let (Some((dn, mn, vn)), Some((do_, mo, vo))) = (newer, older) {
-            // Total silent gap between the flanking segments.
-            if dn + do_ - 1 <= BRIDGE_GAP && (mn - mo).abs() <= BRIDGE_PITCH_TOL {
+        if let (Some((dn, mn, vn)), Some((do_, mo))) = (newer, older) {
+            let gap_len = dn + do_ - 1;
+            if gap_len <= BRIDGE_GAP
+                && (mn - mo).abs() <= BRIDGE_PITCH_TOL
+                && !self.gap_splits(lane, age + do_, gap_len, vn)
+            {
+                let (_, _, vo) = self.segment(lane, age + do_);
                 return ((mn + mo) / 2, vn.min(vo), false);
             }
         }
@@ -909,20 +878,8 @@ impl Viz {
                     muted || age > RHYTHM_TRAVEL_COLS,
                 );
             }
-            // Pitch labels on note heads (head = leading left end;
-            // x(age) = judge_x + (TRAVEL-age)*px).
-            self.draw_lane_labels(
-                lane,
-                h,
-                RHYTHM_TRAVEL_COLS + 4,
-                px,
-                judge_x as i32 + RHYTHM_TRAVEL_COLS as i32 * px as i32,
-                -1,
-                false,
-            );
             // Judgment line on top of notes.
             ui::rect(judge_x, y0, 2, h, FS_PLAYHEAD);
-            self.draw_current_pitch(lane, h, RHYTHM_TRAVEL_COLS, judge_x + 6);
         }
         ui::viz_present();
     }
@@ -958,10 +915,6 @@ impl Viz {
                     muted,
                 );
             }
-            // Pitch labels anchored at the head (right end of a
-            // run; newest column is at the playhead on the left).
-            self.draw_lane_labels(lane, h, COLS, col_w, PLOT_X as i32, 1, true);
-            self.draw_current_pitch(lane, h, 0, PLOT_X + 4);
         }
         // Playhead: bright line + triangle marker at the top,
         // spanning all lanes like an editor cursor.
@@ -1384,82 +1337,94 @@ mod tests {
         assert_eq!(viz.lane_count, 29);
     }
 
-    #[test]
-    fn bridged_hold_and_true_head() {
-        // Synthetic history: note, 3 silent cols, same note again
-        // (re-articulated hold: bridged, second segment not a head),
-        // then a long gap and a pitch change (true head).
+    /// Push a chronological column history into lane 0.
+    fn history(cols: &[(i16, u8)]) -> Viz {
         let mut viz = Viz::new(0);
-        let mut push = |viz: &mut Viz, midi: i16, vol: u8| {
+        for &(midi, vol) in cols {
             viz.hist[0][viz.head] = (midi, vol);
             viz.head = (viz.head + 1) % COLS;
-        };
-        for _ in 0..6 {
-            push(&mut viz, 69, 12);
         }
+        viz
+    }
+
+    /// Effective states oldest..newest as a string: H head,
+    /// . sounding, ~ bridged gap, _ silent/notched.
+    fn states(viz: &Viz, n: usize) -> String {
+        (0..n)
+            .rev()
+            .map(|age| {
+                let (m, v, head) = viz.effective(0, age);
+                if v == 0 || m < 0 {
+                    '_'
+                } else if head {
+                    'H'
+                } else if viz.at_age(0, age).1 == 0 {
+                    '~'
+                } else {
+                    '.'
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn beat_pulses_split_long_holds_bridge() {
+        // Megami Tensei II N163 beat pulse, columns as sampled at
+        // 30 Hz (peak of 2 frames): envelope 6,6,4 repeating with
+        // no silent column. Each beat must be its own block with a
+        // notched gap and a head (rhythm flash per beat).
+        let mut cols = Vec::new();
+        for _ in 0..4 {
+            cols.extend_from_slice(&[(69, 6), (69, 6), (69, 4)]);
+        }
+        let viz = history(&cols);
+        assert_eq!(states(&viz, cols.len()), "H._H._H._H..");
+        // Gated pulse with a real silent gap (ON 3 cols, off 3):
+        // >= 100 ms silence is never bridged.
+        let mut cols = Vec::new();
         for _ in 0..3 {
-            push(&mut viz, -1, 0);
+            cols.extend_from_slice(&[
+                (69, 9), (69, 9), (69, 5), (-1, 0), (-1, 0), (-1, 0),
+            ]);
         }
-        for _ in 0..6 {
-            push(&mut viz, 69, 12);
+        let viz = history(&cols);
+        assert_eq!(states(&viz, cols.len()), "H..___H..___H..___");
+        // Short segment + brief gap is a pulse, not a hold reload.
+        let mut cols = Vec::new();
+        for _ in 0..3 {
+            cols.extend_from_slice(&[(69, 12), (69, 12), (69, 12), (-1, 0)]);
         }
-        // Newest segment head is at age 5: bridged, not a head.
-        let (_, _, head) = viz.effective(0, 5);
-        assert!(!head);
-        // Gap column age 7 is bridged into the hold.
-        assert_eq!(viz.effective(0, 7).0, 69);
-        for _ in 0..8 {
-            push(&mut viz, -1, 0);
+        let viz = history(&cols);
+        assert_eq!(states(&viz, cols.len()), "H.._H.._H.._");
+        // True hold, constant volume, driver reloads with a 1-2
+        // column level drop: bridged into one bar, no new head.
+        for gap in 1..=2 {
+            let mut cols = Vec::new();
+            for _ in 0..3 {
+                for _ in 0..12 {
+                    cols.push((69, 12));
+                }
+                for _ in 0..gap {
+                    cols.push((-1, 0));
+                }
+            }
+            let viz = history(&cols);
+            let st = states(&viz, cols.len());
+            assert_eq!(st.matches('H').count(), 1, "gap {gap}: {st}");
+            assert!(st.contains('~'), "gap {gap}: {st}");
         }
-        push(&mut viz, 72, 12);
-        let (_, _, head) = viz.effective(0, 0);
-        assert!(head);
-    }
-
-    #[test]
-    fn pitch_names_naturals_sharps_octaves() {
-        let name = |m: i16| {
-            let (buf, len) = pitch_name(m);
-            core::str::from_utf8(&buf[..len]).unwrap().to_string()
-        };
-        assert_eq!(name(60), "C4"); // middle C
-        assert_eq!(name(61), "C#4");
-        assert_eq!(name(66), "F#4");
-        assert_eq!(name(69), "A4");
-        assert_eq!(name(59), "B3"); // octave boundary below
-        assert_eq!(name(71), "B4");
-        assert_eq!(name(72), "C5"); // octave boundary above
-        assert_eq!(name(24), "C1");
-        assert_eq!(name(108), "C8");
-        assert_eq!(name(39), "D#2");
-    }
-
-    #[test]
-    fn pitch_label_fit_thresholds() {
-        // Melodic lanes only: NOI/DMC/MMC5-PCM never labelled.
-        assert!(!label_fits(3, 38, 200, 60));
-        assert!(!label_fits(4, 38, 200, 36));
-        assert!(!label_fits(20, 23, 200, 36));
-        // Breakdown 2 px/col: natural "C4" needs 18 px = 9 cols,
-        // sharp "F#4" needs 26 px = 13 cols.
-        assert!(label_fits(0, 38, 18, 60));
-        assert!(!label_fits(0, 38, 16, 60));
-        assert!(label_fits(0, 38, 26, 66));
-        assert!(!label_fits(0, 38, 24, 66));
-        // Rhythm 4 px/col: 5 cols natural, 7 cols sharp.
-        assert!(label_fits(21, 13, 20, 60)); // N163 lane, 13 px tall
-        assert!(!label_fits(21, 13, 16, 60));
-        // Lane height gate: 11-lane VRC7 (16 px) and 13-lane N163
-        // (13 px) get in-block labels; below 12 px they do not.
-        assert!(label_fits(12, lane_h(11), 100, 60));
-        assert!(label_fits(28, lane_h(13), 100, 60));
-        assert!(!label_fits(0, 11, 100, 60));
-        assert!(!label_fits(0, lane_h(29), 100, 60));
-        // Fallback current-pitch only in the 9..=11 px band.
-        assert!(label_fallback(9));
-        assert!(label_fallback(11));
-        assert!(!label_fallback(12));
-        assert!(!label_fallback(8));
-        assert!(!label_fallback(lane_h(29)));
+        // Gradual swell/trough is one note, not a retrigger.
+        let cols: Vec<(i16, u8)> = [2, 3, 4, 6, 8, 10, 12, 12, 10, 8, 6, 4, 3, 2, 3, 4, 6, 8, 10, 12]
+            .iter()
+            .map(|&v| (69, v))
+            .collect();
+        let viz = history(&cols);
+        assert_eq!(states(&viz, cols.len()).matches('H').count(), 1);
+        // Pitch change after a brief gap is a head (unchanged).
+        let mut cols = vec![(69, 12); 8];
+        cols.push((-1, 0));
+        cols.extend_from_slice(&[(72, 12); 4]);
+        let viz = history(&cols);
+        assert!(viz.effective(0, 3).2);
     }
 }
