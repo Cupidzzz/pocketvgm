@@ -200,7 +200,7 @@ fn mute_all_chips() {
     chipbox_write(0x3B, 0); // WonderSwan
     chipbox_write(0x44, 0); // SNES SPC
     chipbox_write(0x56, 0x1F); // viz: маски каналов APU сброшены
-    chipbox_write(0x59, 0x1FFF); // viz: маски expansion сброшены
+    chipbox_write(0x59, 0xFFFFFF); // viz: маски expansion сброшены (24 канала)
 }
 
 /// Опрос кнопок по фронту с накоплением: scan() можно звать из любых
@@ -1342,7 +1342,7 @@ fn song_loop(
     gb_diag: bool,
     viz_enabled: bool,
     viz_expansion: u8,
-    viz_title: &'static str,
+    viz_title: &str,
     mut start_song: impl FnMut(u8),
     draw: impl Fn(u8),
 ) -> Ctl {
@@ -1490,22 +1490,24 @@ fn song_loop(
                         }
                     }
                 }
-                let mut exp = [0u8; 44];
-                let mut peaks = [0u8; 13];
+                // Expansion shadow 119 байт (слова 0x5C..=0x79) и
+                // пики 24 каналов (0x5A/0x5B/0x7A, clear-on-read).
+                let mut exp = [0u8; 119];
+                let mut peaks = [0u8; 24];
                 if viz.lane_count > 5 {
-                    for w in 0..11 {
+                    for w in 0..30 {
                         let word = chipbox_read(0x5C + w);
                         for i in 0..4 {
-                            exp[w * 4 + i] = (word >> (8 * i)) as u8;
+                            if w * 4 + i < 119 {
+                                exp[w * 4 + i] = (word >> (8 * i)) as u8;
+                            }
                         }
                     }
-                    let lo = chipbox_read(0x5A);
-                    let hi = chipbox_read(0x5B);
-                    for i in 0..8 {
-                        peaks[i] = (lo >> (4 * i)) as u8 & 0xF;
-                    }
-                    for i in 0..5 {
-                        peaks[8 + i] = (hi >> (4 * i)) as u8 & 0xF;
+                    for (j, reg) in [0x5A, 0x5B, 0x7A].iter().enumerate() {
+                        let word = chipbox_read(*reg);
+                        for i in 0..8 {
+                            peaks[j * 8 + i] = (word >> (4 * i)) as u8 & 0xF;
+                        }
                     }
                 }
                 viz.sample(&regs, chipbox_read(0x57), &exp, &peaks);
@@ -1544,14 +1546,25 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
     let has_vrc6 = expansion & 0x01 != 0;
     let has_vrc7 = expansion & 0x02 != 0;
     let has_fds = expansion & 0x04 != 0;
-    if expansion & !(0x20 | 0x01 | 0x02 | 0x04) != 0 {
+    let has_mmc5 = expansion & 0x08 != 0;
+    let has_n163 = expansion & 0x10 != 0;
+    // Все шесть expansion-чипов поддержаны; предупреждаем только о
+    // битах вне спеки NSF (0x40/0x80 — VT02 и т.п.).
+    if expansion & !(0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20) != 0 {
         println!("ВНИМАНИЕ: NSF просит expansion-чипы 0x{expansion:02x} — сыграет только поддержанное");
     }
     // VRC7: 6502 пишет в $9010/$9030, транслятор переводит в OPL2 — рег
     // 0x34: [1] декод шины, [0] набор патчей VRC7; OPL3 тактуется как
     // OPL2 (3.58 МГц x4). Гейны {OPL, -, -, APU} одни на все песни.
-    // 0x34: [0] патчи VRC7, [1] декод VRC7 $9010/$9030, [2] декод FDS
-    chipbox_write(0x34, (if has_vrc7 { 3 } else { 0 }) | (if has_fds { 4 } else { 0 }));
+    // 0x34: [0] патчи VRC7, [1] декод VRC7 $9010/$9030, [2] декод FDS,
+    // [3] декод MMC5, [4] декод N163
+    chipbox_write(
+        0x34,
+        (if has_vrc7 { 3 } else { 0 })
+            | (if has_fds { 4 } else { 0 })
+            | (if has_mmc5 { 8 } else { 0 })
+            | (if has_n163 { 16 } else { 0 }),
+    );
     if has_vrc7 {
         chipbox_write(0x14, (((3_579_545u64 * 64 / 9) << 32) / CHIPBOX_CLK_HZ) as u32);
     }
@@ -1603,16 +1616,29 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
     let artist = core::str::from_utf8(&data[0x2E..0x4E]).unwrap_or("");
     // VRC6 включается битом 7 контрол-регистра (декод $9xxx-$Bxxx в chipbox)
     let mode: u32 = 6 | if has_vrc6 { 0x80 } else { 0 };
-    let chips = match (has_vrc6, has_fds, has_5b, has_vrc7) {
-        (false, false, false, false) => "2A03",
-        (true, false, false, false) => "2A03+VRC6",
-        (false, true, false, false) => "2A03+FDS",
-        (false, false, true, false) => "2A03+5B",
-        (false, false, false, true) => "2A03+VRC7",
-        (true, false, true, false) => "2A03+VRC6+5B",
-        (true, true, false, false) => "2A03+VRC6+FDS",
-        (false, true, true, false) => "2A03+FDS+5B",
-        _ => "2A03+EXP",
+    // Список чипов собирается из фактически присутствующих — все
+    // комбинации шести expansion-чипов, а не только частые.
+    let mut chips = String::from("2A03");
+    for (present, chip_name) in [
+        (has_vrc6, "VRC6"),
+        (has_fds, "FDS"),
+        (has_5b, "5B"),
+        (has_vrc7, "VRC7"),
+        (has_mmc5, "MMC5"),
+        (has_n163, "N163"),
+    ] {
+        if present {
+            chips.push('+');
+            chips.push_str(chip_name);
+        }
+    }
+    // Заголовок viz-тулбара: после "PIANO ROLL" влезает ~20 символов,
+    // длинные комбинации (5-6 чипов) ужимаются до 2A03+EXP; полный
+    // список остаётся на экране трека.
+    let viz_title = if chips.len() <= 20 {
+        chips.clone()
+    } else {
+        String::from("2A03+EXP")
     };
     let draw = |s: u8| {
         ui::screen(
@@ -1620,15 +1646,15 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
             name.trim_end_matches('\0'),
             artist.trim_end_matches('\0'),
             "Famicom / NES",
-            chips,
+            &chips,
             Some((s + 1, num_songs)),
             pl.track(),
         );
     };
 
     chipbox_write(0x56, 0x1F); // viz: все каналы APU включены
-    chipbox_write(0x59, 0x1FFF); // viz: все каналы expansion включены
-    song_loop(num_songs, song, mode, pl, Some("NSF songs"), &[], false, true, expansion, chips, move |s| {
+    chipbox_write(0x59, 0xFFFFFF); // viz: все каналы expansion включены
+    song_loop(num_songs, song, mode, pl, Some("NSF songs"), &[], false, true, expansion, &viz_title, move |s| {
         // Стаб: SEI, банки (если надо), A=песня X=0(NTSC) Y=0, JSR INIT,
         // цикл по play-тику ($5FF0), JSR PLAY
         let mut stub: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
@@ -3316,6 +3342,8 @@ fn vgm_play(staged: &[u8], pl: &PlayCtx) -> Ctl {
         && header.clocks.ymf262 == 0
         && header.clocks.ym3812 == 0
         && header.clocks.ym3526 == 0;
+    // Пишется только бит патчей VRC7: декоды NSF (VRC7/FDS/MMC5/N163,
+    // биты 1-4) этим сбрасываются, чтобы не мешать VGM.
     chipbox_write(0x34, if opll && header.clocks.vrc7 { 1 } else { 0 });
     // OPN (YM2203/YM2608): своего RTL нет, но FM-часть регистрово
     // совместима с нашим YM2612, а SSG — это jt49. Делители сняты с

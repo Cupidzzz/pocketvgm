@@ -472,10 +472,11 @@ pub fn title(version: &str, core: crate::support::CoreKind) {
             text(12, 120, "nanoSPC / FpgaSnes", DIM, 1);
         }
         _ => {
-            text(12, 86, "Sega: MD / 32X / CD / SMS / GG", FG, 1);
-            text(12, 100, "Nintendo: NES / Game Boy", FG, 1);
-            text(12, 114, "PCE / WonderSwan / Pico", FG, 1);
-            text(12, 128, "MSX / Vectrex / ZX / PC-88/98", FG, 1);
+            // NSFViz: NES-only slim core (non-NES VGM plays in stock PocketVGM)
+            text(12, 86, "NSFViz: NES / NSF only", FG, 1);
+            text(12, 100, "2A03 + VRC6/VRC7/FDS/5B", FG, 1);
+            text(12, 114, "MMC5 / Namco 163", FG, 1);
+            text(12, 128, "Other VGM: stock PocketVGM", FG, 1);
         }
     }
     hline(144, DIM);

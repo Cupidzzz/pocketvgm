@@ -785,6 +785,141 @@ static int viz_exp_selftest(const char* out) {
     return (shadow_ok && peaks_ok && mute_ok) ? 0 : 1;
 }
 
+// Viz MMC5+N163: пульс MMC5 на ~440 Гц + PCM-пила в PLAY, N163 —
+// 4 канала, слот 7 играет квадрат ~440 Гц. Проверяем тень (0x67 —
+// слово тени байтов 44-47, пики N163 на 0x7A: адрес 0x67 занят тенью),
+// пики 0x5B/0x7A, глушение маской 0x59 и очистку пика PCM по чтению.
+static int viz_mmc5_n163_selftest(const char* out) {
+    std::vector<uint8_t> prog;
+    auto lda = [&](uint8_t v) { prog.insert(prog.end(), {0xA9, v}); };
+    auto sta = [&](uint16_t a) {
+        prog.insert(prog.end(), {0x8D, (uint8_t)a, (uint8_t)(a >> 8)});
+    };
+    // INIT @ $8000
+    lda(0x01); sta(0x5015);            // MMC5: включить pulse1
+    lda(0xBF); sta(0x5000);            // duty, halt, конст. громкость 15
+    lda(0x00); sta(0x5001);            // sweep (у MMC5 нет, тень)
+    lda(0xFD); sta(0x5002);            // период 253 -> ~440 Гц
+    lda(0x00); sta(0x5003);            // период hi + загрузка длины
+    lda(0x00); sta(0x5010);            // PCM: режим записи
+    lda(0x80); sta(0xF800);            // N163: адрес 0, автоинкремент
+    prog.insert(prog.end(), {0xA2, 0x08});        // LDX #8
+    size_t loop1 = prog.size();
+    lda(0xFF); sta(0x4800);            // волна: 16 нибблов 15
+    prog.insert(prog.end(), {0xCA, 0xD0,
+        (uint8_t)(loop1 - (prog.size() + 3))});   // DEX, BNE loop1
+    prog.insert(prog.end(), {0xA2, 0x08});
+    size_t loop2 = prog.size();
+    lda(0x00); sta(0x4800);            // волна: 16 нибблов 0
+    prog.insert(prog.end(), {0xCA, 0xD0,
+        (uint8_t)(loop2 - (prog.size() + 3))});
+    lda(0xF8); sta(0xF800);            // адрес 0x78 (слот 7), автоинкремент
+    lda(0xD5); sta(0x4800);            // freq lo
+    lda(0x00); sta(0x4800);            // phase lo
+    lda(0x78); sta(0x4800);            // freq mid (freq=0x78D5)
+    lda(0x00); sta(0x4800);            // phase mid
+    lda(0xE0); sta(0x4800);            // длина 32 ниббла, freq hi 0
+    lda(0x00); sta(0x4800);            // phase hi
+    lda(0x00); sta(0x4800);            // адрес волны 0
+    lda(0x3F); sta(0x4800);            // 4 канала, громкость 15
+    prog.push_back(0x60);              // RTS
+    // PLAY: PCM-пила 0..255 записями в $5011
+    uint16_t play_addr = 0x8000 + (uint16_t)prog.size();
+    prog.insert(prog.end(), {0xA2, 0x00});        // LDX #0
+    size_t loop3 = prog.size();
+    prog.push_back(0x8A);              // TXA
+    sta(0x5011);
+    prog.insert(prog.end(), {0xE8, 0xD0,
+        (uint8_t)(loop3 - (prog.size() + 3))});   // INX, BNE loop3
+    prog.push_back(0x60);              // RTS
+
+    const uint8_t stub[] = {
+        0x78,                                      // SEI
+        0x20, 0x00, 0x80,                          // JSR INIT
+        0xAD, 0xF0, 0x5F, 0xF0, 0xFB,              // $5004: ждать тик
+        0x8D, 0xF0, 0x5F,                          // сброс тика
+        0x20, (uint8_t)play_addr, (uint8_t)(play_addr >> 8),
+        0x4C, 0x04, 0x50,                          // JMP $5004
+        0x40,                                      // $5012 RTI
+    };
+    static const uint8_t vecs[6] = {0x12, 0x50, 0x00, 0x50, 0x12, 0x50};
+
+    Tb tb;
+    mute_all(tb);
+    tb.wb(0xC, true, 80);              // APU (MMC5 подмешан в него)
+    tb.wb(0x34, true, 0x18);           // mmc5_en | n163_en
+    tb.wb(0xB, true, (uint32_t)(1789773.0 / CLK_HZ * 4294967296.0 + 0.5));
+    tb.wb(0xF, true, (uint32_t)(60.0 / CLK_HZ * 4294967296.0 + 0.5));
+
+    tb.wb(8, true, 0x700000);
+    for (size_t i = 0; i < prog.size(); i += 2)
+        tb.wb(9, true, prog[i] | (i + 1 < prog.size() ? prog[i+1] << 8 : 0));
+    for (size_t i = 0; i < sizeof stub; i++) tb.wb(0xD, true, i << 8 | stub[i]);
+    for (size_t i = 0; i < 6; i++) tb.wb(0xE, true, i << 8 | vecs[i]);
+
+    tb.wb(2, true, 1);
+    for (int i = 0; i < 2048; i++) tb.step();
+    tb.wb(2, true, 6);                 // nsf_mode | cpu_run
+    while (tb.cycle < (uint64_t)(0.4 * CLK_HZ)) tb.step();
+
+    uint32_t r34 = tb.wb(0x34, false);
+    uint32_t sh_mmc5 = tb.wb(0x67, false);  // тень [44-47]: $5000-$5003
+    uint32_t sh_pcm = tb.wb(0x69, false);   // тень [52-54]: $5010/11/15
+    uint32_t sh_n163a = tb.wb(0x78, false); // тень [112-115]
+    uint32_t sh_n163b = tb.wb(0x79, false); // тень [116-118]
+    uint32_t peaks_mid = tb.wb(0x5B, false);
+    uint32_t peaks_hi = tb.wb(0x7A, false);
+    auto nib = [&](uint32_t w, int ch) { return (w >> (4 * ch)) & 0xF; };
+    // каналы 13/14/15 — нибблы 5/6/7 слова 0x5B; слот 7 N163 — канал 23
+    bool shadow_ok = r34 == 0x18 && sh_mmc5 == 0x00FD00BF
+        && (sh_pcm & 0xFFFFFF) == 0x01FF00
+        && sh_n163a == 0xE0007800 && sh_n163b == 0x003F0000;
+    bool peaks_ok = nib(peaks_mid, 5) == 15 && nib(peaks_mid, 6) == 0
+        && nib(peaks_mid, 7) == 15 && nib(peaks_hi, 7) == 15
+        && (peaks_hi & 0x0FFFFFFF) == 0;
+    fprintf(stderr, "viz-mmc5-n163: r34=%x sh=%08x/%08x/%08x/%08x "
+            "peaks5B=%08x peaks7A=%08x\n",
+            r34, sh_mmc5, sh_pcm, sh_n163a, sh_n163b, peaks_mid, peaks_hi);
+
+    auto rms = [&](size_t from, size_t to) {
+        double acc = 0;
+        for (size_t i = from; i < to; i++) acc += (double)tb.pcm[2*i] * tb.pcm[2*i];
+        return sqrt(acc / std::max<size_t>(1, to - from));
+    };
+    size_t n0 = tb.pcm.size() / 2;
+    double rms_on = rms(n0 / 2, n0);
+    tb.wb(0x59, true, 0);              // заглушить все expansion
+    uint64_t until = tb.cycle + (uint64_t)(0.4 * CLK_HZ);
+    while (tb.cycle < until) tb.step();
+    size_t n1 = tb.pcm.size() / 2;
+    double rms_off = rms(n1 - (n1 - n0) / 4, n1);
+    uint32_t peaks_muted = tb.wb(0x7A, false);
+    bool mute_ok = rms_on > 300 && rms_off < rms_on * 0.25
+        && nib(peaks_muted, 7) == 15;  // пики маской не гейтятся
+
+    // Очистка пика по чтению: стоп CPU (PCM-записи прекращаются,
+    // таймер активности истекает), первое чтение 0x5B ещё видит пик
+    // PCM, второе — уже ноль; пульс MMC5 при этом продолжает звучать
+    tb.wb(0x59, true, 0xFFFFFF);
+    uint32_t mask_rb = tb.wb(0x59, false);
+    // запись маски очистила пики: даём PLAY снова набить пик PCM
+    until = tb.cycle + (uint64_t)(0.03 * CLK_HZ);
+    while (tb.cycle < until) tb.step();
+    tb.wb(2, true, 2);                 // nsf_mode без cpu_run
+    until = tb.cycle + (uint64_t)(0.02 * CLK_HZ);
+    while (tb.cycle < until) tb.step();
+    uint32_t pk1 = tb.wb(0x5B, false);
+    uint32_t pk2 = tb.wb(0x5B, false);
+    bool clear_ok = mask_rb == 0xFFFFFF && nib(pk1, 7) == 15
+        && nib(pk2, 7) == 0 && nib(pk2, 5) == 15;
+    fprintf(stderr, "viz-mmc5-n163: rms on=%.0f off=%.0f pk=%08x/%08x -> %s\n",
+            rms_on, rms_off, pk1, pk2,
+            (shadow_ok && peaks_ok && mute_ok && clear_ok) ? "OK" : "FAIL");
+    uint32_t rate = (uint32_t)((double)tb.pcm.size() / 2 / (tb.cycle / CLK_HZ) + 0.5);
+    write_wav_file(out, tb.pcm, rate);
+    return (shadow_ok && peaks_ok && mute_ok && clear_ok) ? 0 : 1;
+}
+
 // Селфтест GBS: SM83 играет пульс на GB APU, PLAY повышает частоту.
 // В симуляции gb_clk замедлен до ~1 МГц (клок сима всего 8 МГц).
 static int gbs_selftest(const char* out, double seconds) {
@@ -1983,6 +2118,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--ff-selftest")) { return ff_selftest(); }
         else if (!strcmp(argv[i], "--vrc6-selftest")) { return vrc6_selftest(out, 1.0); }
         else if (!strcmp(argv[i], "--viz-exp-selftest")) { return viz_exp_selftest(out); }
+        else if (!strcmp(argv[i], "--viz-mmc5-n163-selftest")) { return viz_mmc5_n163_selftest(out); }
         else if (!strcmp(argv[i], "--huc-selftest")) { return huc_selftest(out, max_seconds > 0 ? max_seconds : 1.0); }
         else if (!strcmp(argv[i], "--scc-selftest")) { return scc_selftest(out, 1.0); }
         else if (!strcmp(argv[i], "--okim-selftest")) { return okim_selftest(out, 1.0); }

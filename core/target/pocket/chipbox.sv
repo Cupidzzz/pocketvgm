@@ -68,19 +68,30 @@
 //            через кольцо в PSRAM (байт 0x200000, свободно в NSF-режиме),
 //            [1] сброс кольца (flush). Чтение: {fill[17:0], primed, en}.
 //            Пока кольцо не заполнилось на глубину задержки — тишина.
-//   0x59 RW — viz expansion: маска включения каналов [12:0]
-//            {VRC7 ch5..0, 5B C,B,A, FDS, VRC6 saw,p2,p1}, сброс — все 1.
-//            Глушит на микшере (VRC6/FDS/5B) и key-гейтом (VRC7).
-//   0x5A/0x5B R — viz expansion: пиковые уровни каналов по 4 бита
-//            (0x5A: каналы 0-7, 0x5B: каналы 8-12 в том же порядке бит,
-//            что 0x59), пик с последнего чтения слова; чтение очищает.
+//   0x34 RW — expansion NSF: [0] набор патчей OPLL (1 = VRC7),
+//            [1] декод VRC7 $9010/$9030, [2] декод FDS $4023/$4040+,
+//            [3] декод MMC5 $5000-$5015, [4] декод N163 $4800/$F800.
+//   0x59 RW — viz expansion: маска включения каналов [23:0]
+//            {N163 слоты 7..0, MMC5 PCM,p2,p1, VRC7 ch5..0,
+//            5B C,B,A, FDS, VRC6 saw,p2,p1}, сброс — все 1.
+//            Глушит на микшере (VRC6/FDS/5B/N163), key-гейтом (VRC7)
+//            и маской audio_channels второго APU (MMC5).
+//   0x5A/0x5B/0x7A R — viz expansion: пиковые уровни каналов по 4 бита
+//            (0x5A: каналы 0-7, 0x5B: каналы 8-15, 0x7A: каналы 16-23
+//            — не 0x67: тот адрес внутри диапазона тени ниже,
+//            порядок бит как в 0x59), пик с последнего чтения слова;
+//            чтение очищает свои каналы, запись 0x59 — все.
 //            VRC7 в железе не измеряется (OPL3 общий) — там нули,
 //            фирмварь считает уровень из тени key/volume.
-//   0x5C-0x66 R — viz expansion: тень регистров, 44 байта по 4 в слове:
+//   0x5C-0x79 R — viz expansion: тень регистров, 119 байт по 4 в слове
+//            (последнее слово — 3 байта):
 //            [0-8] VRC6 p1/p2/saw {ctrl/rate, per_lo, per_hi|en},
 //            [9-12] FDS $4080,$4082,$4083,$4089,
 //            [13-25] 5B регистры AY $00-$0C,
-//            [26-43] VRC7 $10-15,$20-25,$30-35.
+//            [26-43] VRC7 $10-15,$20-25,$30-35,
+//            [44-51] MMC5 $5000-$5007, [52] $5010, [53] $5011,
+//            [54] $5015, [55-118] N163 звуковое ОЗУ $40-$7F
+//            (только записи CPU, writeback фазы не тенится).
 //
 // Режим GBS (бит 3 регистра 0x2, запуск — бит 2, как NSF): SM83 + GB APU
 // (gbsbox, свой клоковый домен ~4.19 МГц); GBS-данные в том же регионе
@@ -108,8 +119,13 @@
 //   M4_ARCADE  — аркадный вариант: YM2151, SegaPCM, MSM6258, OKIM6295,
 //                K053260 (+ общие YM2612/SN76489/OPL3). Сюда же X68000.
 //   M4_SNES    — отдельный SNES-вариант: SPC700 + S-DSP, без HOME/ARCADE.
-//   (по умолчанию) — домашний: MD, NES, AY, SID, Game Boy, OPL3, SCC
-// Дальше в коде гейтим по производным M4_HAS_HOME / M4_HAS_ARCADE.
+//   (по умолчанию) — домашний NES-only (NSFViz): 6502, APU+MMC5,
+//                VRC6, FDS, AY (5B), OPL3/OPLL (VRC7), N163. Остальные
+//                домашние чипы (Game Boy, YM2612/SN76489, RF5C164,
+//                PWM32X, HuC6280, SCC, uPD7759, WonderSwan) убраны:
+//                с MMC5+N163 кристалл иначе не вмещался (было 98%).
+// Дальше в коде гейтим по производным M4_HAS_HOME / M4_HAS_ARCADE;
+// M4_HAS_EXTRAS — домашние чипы вне NES-набора (симуляция, не кристалл).
 `ifdef M4_SIM
   `define M4_HAS_HOME
   `define M4_HAS_ARCADE
@@ -122,6 +138,12 @@
   `define M4_HAS_SPC
 `else
   `define M4_HAS_HOME
+  `define M4_NES_ONLY
+`endif
+`ifdef M4_HAS_HOME
+  `ifndef M4_NES_ONLY
+    `define M4_HAS_EXTRAS
+  `endif
 `endif
 
 // SID (C64) убран из битстрима по решению владельца 2026-09-05: C64 —
@@ -288,7 +310,7 @@ module chipbox #(
   // Тоже вне гейта: режим применяется в ОБОИХ вариантах, и в аркадном
   // ветвь `else` ссылается на этот же регистр.
   reg [1:0] out_mode = 0;
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
   reg [31:0] scc_phase_inc = DEFAULT_SCC_PHASE_INC;
   reg [7:0] scc_gain = 8'd64;
   reg [31:0] huc_phase_inc = DEFAULT_HUC_PHASE_INC;
@@ -379,18 +401,49 @@ module chipbox #(
   reg [7:0] viz_shadow[22];
   reg [4:0] viz_chan_en = 5'b11111;
   wire [19:0] apu_viz_levels; // из APU, читается словом 0x57
-  // Viz expansion (VRC6/FDS/5B/VRC7): маска, тень регистров и пиковые
-  // уровни каналов. Порядок каналов везде один: 0 VRC6 p1, 1 VRC6 p2,
-  // 2 VRC6 saw, 3 FDS, 4-6 5B A/B/C, 7-12 VRC7 ch0-5.
+  // Viz expansion (VRC6/FDS/5B/VRC7/MMC5/N163): маска, тень регистров
+  // и пиковые уровни каналов. Порядок каналов везде один: 0 VRC6 p1,
+  // 1 VRC6 p2, 2 VRC6 saw, 3 FDS, 4-6 5B A/B/C, 7-12 VRC7 ch0-5,
+  // 13 MMC5 p1, 14 MMC5 p2, 15 MMC5 PCM, 16-23 N163 слоты 0-7.
 `ifdef M4_HAS_HOME
-  reg [12:0] viz_exp_en = 13'h1FFF;
+  reg [23:0] viz_exp_en = 24'hFF_FFFF;
 `else
   // Expansion viz только в домашнем варианте (NSFViz): аркадный и
-  // SNES варианты на пределе ALM, там маска навсегда «все включены».
-  wire [12:0] viz_exp_en = 13'h1FFF;
+  // SNES варианты на пределе ALM, там маска навсегда «все включены»
+  // (железа MMC5/N163 там нет).
+  wire [23:0] viz_exp_en = 24'hFF_FFFF;
 `endif
-  reg [7:0] viz_exp_shadow[44];
-  reg [3:0] viz_exp_peak[13];
+  reg [7:0] viz_exp_shadow[119];
+  reg [3:0] viz_exp_peak[24];
+  // Очистка пиков: чтение слова чистит свои каналы, запись маски — все
+  wire viz_peak_clr_lo = stb && cyc && !we && !wb_served && addr[6:0] == 7'h5A;
+  wire viz_peak_clr_mid = stb && cyc && !we && !wb_served && addr[6:0] == 7'h5B;
+  wire viz_peak_clr_hi = stb && cyc && !we && !wb_served && addr[6:0] == 7'h7A;
+  wire viz_peak_clr_all = stb && cyc && we && !wb_served && addr[6:0] == 7'h59;
+  // Индекс байта тени для чтения 0x5C-0x79 (по 4 байта в слове)
+  wire [6:0] viz_sh_idx = (addr[6:0] - 7'h5C) << 2;
+`ifdef M4_HAS_HOME
+  // MMC5 (NSF): пульсы CPU-декодера; второй APU — у микшера ниже.
+  // mmc5_wr — любая запись $5000-$5015 (тень/PCM), mmc5_cs_cpu —
+  // строб в APU, держится до фронта PHI2, как apu_cs_cpu.
+  reg mmc5_wr = 0;
+  reg [7:0] mmc5_cpu_addr = 0;
+  reg [7:0] mmc5_cpu_din = 0;
+  reg mmc5_cs_cpu = 0;
+  reg [4:0] mmc5_apu_addr = 0;
+  reg [7:0] mmc5_apu_din = 0;
+  wire [7:0] mmc5_dout;
+  reg mmc5_pcm_mode = 0;  // $5010 бит 0: 0 запись PCM, 1 чтение/DMA
+  // N163 (NSF): пульсы портов $F800/$4800, модуль — у микшера ниже
+  reg n163_addr_wr = 0;
+  reg n163_data_wr = 0;
+  reg n163_data_rd = 0;
+  reg [7:0] n163_cpu_din = 0;
+  wire [7:0] n163_dout;
+  wire [6:0] n163_cur_addr;
+  wire signed [15:0] n163_snd;
+  wire [31:0] n163_levels;
+`endif
   // Записи FDS от 6502 (NSF): $4023/$4040-$4097, пульс из CPU-декодера;
   // мультиплексор с секвенсором — у инстанса fds ниже.
   reg fds_cpu_wr = 0;
@@ -417,9 +470,13 @@ module chipbox #(
   reg vrc6_wr = 0;
 `ifdef M4_HAS_HOME
   // OPLL (YM2413/VRC7) на OPL3 через транслятор opll2opl, рег 0x34:
-  // [0] набор патчей (1 = VRC7), [1] декод $9010/$9030 на шине 6502 (NSF)
+  // [0] набор патчей (1 = VRC7), [1] декод $9010/$9030 на шине 6502 (NSF),
+  // [2] FDS (fds_nsf_en выше), [3] декод MMC5 $5000-$5015,
+  // [4] декод N163 $4800-$4FFF/$F800-$FFFF
   reg opll_set = 0;
   reg vrc7_nsf_en = 0;
+  reg mmc5_en = 0;
+  reg n163_en = 0;
 `endif
   reg [1:0] vrc6_blk = 0;
   reg [1:0] vrc6_rsel = 0;
@@ -465,7 +522,7 @@ module chipbox #(
   reg [31:0] gb_phase_inc = DEFAULT_GB_PHASE_INC;
   reg gb_stub_wr = 0;
   reg [14:0] gb_stub_wr_addr = 0;
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
   reg [14:0] gb_rom_dbg_addr = 0;
   wire [7:0] gb_rom_dbg_data;
   wire [47:0] gb_snd_touched;
@@ -610,7 +667,7 @@ module chipbox #(
 
   always @(posedge clk) begin
     ack <= 0;
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
     // Перезагрузка указателя RF5C164 — здесь и только здесь
     rf5c_ptr_tog_d <= rf5c_ptr_tog;
     if (rf5c_ptr_loading) rf5c_ram_ptr <= rf5c_ptr_val;
@@ -699,7 +756,7 @@ module chipbox #(
       nsf_fetch <= nsf_fetch + 1'b1;
     end
 
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
     // ROM-чтения GBS: запрос по смене toggle (адрес квазистатичен)
     if (gbs_req_sync[2] != gbs_req_sync[1] && !gbs_pending && !gbs_wait_data) begin
       gbs_pending <= 1;
@@ -776,7 +833,7 @@ module chipbox #(
       fsm_wr_lane <= fsm_wr_addr[0];
       fsm_wr_byte_l <= fsm_wr_data;
     end
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
     else if (rf5c_wr_req && !fsm_wr_pending && !rf5c_ptr_loading) begin
       // ОЗУ сэмплов RF5C164: рипы Mega CD пишут в него ПО ХОДУ трека,
       // поэтому запись идёт через очередь команд, а не заливкой.
@@ -787,6 +844,8 @@ module chipbox #(
       fsm_wr_byte_l <= rf5c_ram_data;
       rf5c_ram_ptr <= rf5c_ram_ptr + 16'd1;
     end
+`endif
+`ifdef M4_HAS_HOME
     else if (sid_wr_req && !fsm_wr_pending) begin
       fsm_wr_pending <= 1;
       fsm_wr_word <= NSF_BASE_WORD + {7'b0, sid_wr_addr[15:1]};
@@ -891,7 +950,7 @@ module chipbox #(
     if (!mem_busy && !mem_rd && !mem_wr
         && !dmc_wait_data && !nsf_inflight && !gbs_wait_data && !dbg_wait
         && !dly_wait
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
         && !rf5c_wait
 `endif
 `ifdef M4_HAS_ARCADE
@@ -929,7 +988,7 @@ module chipbox #(
         dmc_lane <= apu_dma_addr[0];
         dmc_pending <= 0;
         dmc_wait_data <= 1;
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
       end else if (gbs_pending) begin
         mem_rd <= 1;
         mem_addr <= NSF_BASE_WORD + {3'b0, gbs_rom_addr[19:1]};
@@ -1050,7 +1109,7 @@ module chipbox #(
               wr_ptr <= 0;
               viz_chan_en <= 5'b11111;
 `ifdef M4_HAS_HOME
-              viz_exp_en <= 13'h1FFF;
+              viz_exp_en <= 24'hFF_FFFF;
 `endif
               dly_en <= 0;
               dly_flush_t <= ~dly_flush_t;
@@ -1080,27 +1139,30 @@ module chipbox #(
             ofile_data <= data_write;
             ofile_wr   <= 1;
           end
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
           6'h21: scc_phase_inc <= data_write;
           6'h22: scc_gain <= data_write[7:0];
-`ifdef M4_HAS_HOME
           6'h29: gb_rom_dbg_addr <= data_write[14:0];
-`endif
           6'h27: huc_phase_inc <= data_write;
           6'h28: huc_gain <= data_write[7:0];
-          6'h2C: md_lpf_mode <= data_write[1:0];
-          6'h2D: nes_flt_mode <= data_write[1:0];
-          6'h2E: {sn_sr15, sn_fb_mask} <= data_write[16:0];
-          6'h2F: sn_stereo_en <= data_write[0];
-          6'h31: fds_gain <= data_write[7:0];
           6'h37: pwm_gain <= data_write[7:0];
           6'h32: rf5c_gain <= data_write[7:0];
           6'h33: rf5c_phase_inc <= data_write;
-          6'h34: {fds_nsf_en, vrc7_nsf_en, opll_set} <= data_write[2:0];
           6'h38: upd_phase_inc <= data_write;
           6'h39: upd_gain <= data_write[7:0];
           6'h3A: ws_phase_inc <= data_write;
           6'h3B: ws_gain <= data_write[7:0];
+`endif
+`ifdef M4_HAS_HOME
+          6'h2C: md_lpf_mode <= data_write[1:0];
+          6'h2D: nes_flt_mode <= data_write[1:0];
+          // Конфиг SN76489 в NES-only — безобидное хранилище: чипа нет,
+          // но фирмварь может писать регистры по привычке VGM-пути
+          6'h2E: {sn_sr15, sn_fb_mask} <= data_write[16:0];
+          6'h2F: sn_stereo_en <= data_write[0];
+          6'h31: fds_gain <= data_write[7:0];
+          6'h34: {n163_en, mmc5_en, fds_nsf_en, vrc7_nsf_en, opll_set}
+              <= data_write[4:0];
 `endif
 `ifdef M4_HAS_ARCADE
           6'h23: okim_phase_inc <= data_write;
@@ -1149,7 +1211,7 @@ module chipbox #(
           end
           7'h56: viz_chan_en <= data_write[4:0];
 `ifdef M4_HAS_HOME
-          7'h59: viz_exp_en <= data_write[12:0];
+          7'h59: viz_exp_en <= data_write[23:0];
 `endif
           7'h58: begin
             dly_en <= data_write[0];
@@ -1177,6 +1239,17 @@ module chipbox #(
       end else begin
         ack <= 1;
         wb_served <= 1;
+`ifdef M4_HAS_HOME
+        // Тень expansion 0x5C-0x79: 119 байт по 4 в слове, младший
+        // байт — меньший индекс; в последнем слове валидны 3 байта
+        if (addr[6:0] >= 7'h5C && addr[6:0] <= 7'h79) begin
+          data_read <= {(viz_sh_idx == 7'd116) ? 8'b0
+                            : viz_exp_shadow[viz_sh_idx + 7'd3],
+                        viz_exp_shadow[viz_sh_idx + 7'd2],
+                        viz_exp_shadow[viz_sh_idx + 7'd1],
+                        viz_exp_shadow[viz_sh_idx]};
+        end else
+`endif
         case (addr[6:0])
           4'h1: data_read <= {fifo_full, fifo_empty, seq_busy, 16'h0, fifo_used};
           4'h2: data_read <= {dbg_apu_wr, dbg_apu_ce, cpu_ab};
@@ -1195,11 +1268,14 @@ module chipbox #(
           5'h17: data_read <= sn_phase_inc;
           5'h12: data_read <= sid_phase_inc;
           5'h10: data_read <= gb_phase_inc;
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
           6'h29: data_read <= {24'b0, gb_rom_dbg_data};
           6'h2A: data_read <= gb_snd_touched[31:0];
           6'h2B: data_read <= {16'b0, gb_snd_touched[47:32]};
-          6'h34: data_read <= {30'b0, vrc7_nsf_en, opll_set};
+`endif
+`ifdef M4_HAS_HOME
+          6'h34: data_read <= {27'b0, n163_en, mmc5_en, fds_nsf_en,
+              vrc7_nsf_en, opll_set};
 `endif
           5'h18: data_read <= tick_count;
           5'h19: data_read <= {dmc_cnt, pf_cnt};
@@ -1234,22 +1310,13 @@ module chipbox #(
           7'h57: data_read <= {12'b0, apu_viz_levels};
           7'h58: data_read <= {12'b0, dly_fill, dly_primed, dly_en};
 `ifdef M4_HAS_HOME
-          7'h59: data_read <= {19'b0, viz_exp_en};
+          7'h59: data_read <= {8'b0, viz_exp_en};
           7'h5A: data_read <= {viz_exp_peak[7], viz_exp_peak[6], viz_exp_peak[5], viz_exp_peak[4],
                               viz_exp_peak[3], viz_exp_peak[2], viz_exp_peak[1], viz_exp_peak[0]};
-          7'h5B: data_read <= {12'b0, viz_exp_peak[12], viz_exp_peak[11], viz_exp_peak[10],
-                              viz_exp_peak[9], viz_exp_peak[8]};
-          7'h5C: data_read <= {viz_exp_shadow[3], viz_exp_shadow[2], viz_exp_shadow[1], viz_exp_shadow[0]};
-          7'h5D: data_read <= {viz_exp_shadow[7], viz_exp_shadow[6], viz_exp_shadow[5], viz_exp_shadow[4]};
-          7'h5E: data_read <= {viz_exp_shadow[11], viz_exp_shadow[10], viz_exp_shadow[9], viz_exp_shadow[8]};
-          7'h5F: data_read <= {viz_exp_shadow[15], viz_exp_shadow[14], viz_exp_shadow[13], viz_exp_shadow[12]};
-          7'h60: data_read <= {viz_exp_shadow[19], viz_exp_shadow[18], viz_exp_shadow[17], viz_exp_shadow[16]};
-          7'h61: data_read <= {viz_exp_shadow[23], viz_exp_shadow[22], viz_exp_shadow[21], viz_exp_shadow[20]};
-          7'h62: data_read <= {viz_exp_shadow[27], viz_exp_shadow[26], viz_exp_shadow[25], viz_exp_shadow[24]};
-          7'h63: data_read <= {viz_exp_shadow[31], viz_exp_shadow[30], viz_exp_shadow[29], viz_exp_shadow[28]};
-          7'h64: data_read <= {viz_exp_shadow[35], viz_exp_shadow[34], viz_exp_shadow[33], viz_exp_shadow[32]};
-          7'h65: data_read <= {viz_exp_shadow[39], viz_exp_shadow[38], viz_exp_shadow[37], viz_exp_shadow[36]};
-          7'h66: data_read <= {viz_exp_shadow[43], viz_exp_shadow[42], viz_exp_shadow[41], viz_exp_shadow[40]};
+          7'h5B: data_read <= {viz_exp_peak[15], viz_exp_peak[14], viz_exp_peak[13], viz_exp_peak[12],
+                              viz_exp_peak[11], viz_exp_peak[10], viz_exp_peak[9], viz_exp_peak[8]};
+          7'h7A: data_read <= {viz_exp_peak[23], viz_exp_peak[22], viz_exp_peak[21], viz_exp_peak[20],
+                              viz_exp_peak[19], viz_exp_peak[18], viz_exp_peak[17], viz_exp_peak[16]};
 `endif
           7'h41: data_read <= {30'b0, sleep_req_t};
 `ifdef M4_HAS_SPC
@@ -1378,7 +1445,7 @@ module chipbox #(
     if (!pause_r) {cen_rf5c, rf5c_cen_phase} <= {1'b0, rf5c_cen_phase} + {1'b0, rf5c_phase_inc};
   end
 
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
   // Клок Konami SCC (~1.79 МГц)
   reg [31:0] scc_cen_phase = 0;
   reg cen_scc = 0;
@@ -1630,14 +1697,14 @@ module chipbox #(
   // Секвенсор гоняет шину MSX: разблокировка BR2=0x3F (ABHI=0x12), затем
   // регистры звука при ABHI=0x13. Строб CS/WR держится счётом cen_scc:
   // write_request в чипе ловит переход (CS|WR) 1->0 по своему клоку.
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
   reg scc_cs_n = 1;
   reg scc_wr_n = 1;
   reg [4:0] scc_abhi = 0;
   reg [7:0] scc_ablo = 0;
   reg [7:0] scc_db = 0;
 `endif
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
   // HuC6280 PSG (PC Engine). Запись однотактовая, строб не нужен.
   reg        huc_wr = 0;
   reg  [3:0] huc_addr = 0;
@@ -2013,6 +2080,10 @@ module chipbox #(
     fds_cpu_wr <= 0;
 `ifdef M4_HAS_HOME
     vrc7_cpu_wr <= 0;
+    mmc5_wr <= 0;
+    n163_addr_wr <= 0;
+    n163_data_wr <= 0;
+    n163_data_rd <= 0;
 `endif
     if (cpu_reset) begin
       cpu_di_ready <= 1;
@@ -2024,6 +2095,9 @@ module chipbox #(
       nsf_req <= 0;
       ay_cs_cpu_n <= 1;
       ay_wr_cpu_n <= 1;
+`ifdef M4_HAS_HOME
+      mmc5_cs_cpu <= 0;
+`endif
 `ifdef M4_HAS_HOME
       sid_wr_hold <= 0;
       sid_wr_req <= 0;
@@ -2041,6 +2115,9 @@ module chipbox #(
     end else begin
       // снятие строба APU после фронта PHI2 (запись/чтение защёлкнуты)
       if (apu_cs_cpu && nes_phi2 && !nes_phi2_d) apu_cs_cpu <= 0;
+`ifdef M4_HAS_HOME
+      if (mmc5_cs_cpu && nes_phi2 && !nes_phi2_d) mmc5_cs_cpu <= 0;
+`endif
       if (!ay_cs_cpu_n) begin
         ay_cs_cpu_n <= 1;
         ay_wr_cpu_n <= 1;
@@ -2168,6 +2245,45 @@ module chipbox #(
             vrc7_cpu_data <= cpu_do_l;
           end
 `endif
+`ifdef M4_HAS_HOME
+          // MMC5: $5000-$5015. Стаб исполняется из $5000+, но записи
+          // туда из NSF — это регистры чипа, не код.
+          else if (mmc5_en && cpu_ab_l[15:8] == 8'h50
+                   && cpu_ab_l[7:0] <= 8'h15) begin
+            mmc5_wr <= 1;
+            mmc5_cpu_addr <= cpu_ab_l[7:0];
+            mmc5_cpu_din <= cpu_do_l;
+            snd_wr <= snd_wr + 1'b1;
+            if (cpu_ab_l[7:0] <= 8'h07) begin
+              // $5000-$5007 -> пульсы второго APU, ADDR 0-7
+              mmc5_apu_addr <= {2'b00, cpu_ab_l[2:0]};
+              mmc5_apu_din <= cpu_do_l;
+              mmc5_cs_cpu <= 1;
+            end else if (cpu_ab_l[7:0] == 8'h11 && !mmc5_pcm_mode) begin
+              // $5011 -> PCM DAC: ADDR 17 (DMC ain=1). В режиме чтения
+              // ($5010 бит 0) запись игнорируется, DMA не реализован.
+              mmc5_apu_addr <= 5'd17;
+              mmc5_apu_din <= cpu_do_l;
+              mmc5_cs_cpu <= 1;
+            end else if (cpu_ab_l[7:0] == 8'h15) begin
+              // $5015 -> ADDR 21 ($4015: включения пульсов биты 0-1)
+              mmc5_apu_addr <= 5'd21;
+              mmc5_apu_din <= cpu_do_l;
+              mmc5_cs_cpu <= 1;
+            end
+          end
+          // N163: порт данных $4800-$4FFF, адресный порт $F800-$FFFF.
+          // $E000 (sound enable) не декодируем — там данные Sunsoft 5B.
+          else if (n163_en && cpu_ab_l[15:11] == 5'b01001) begin
+            n163_data_wr <= 1;
+            n163_cpu_din <= cpu_do_l;
+            snd_wr <= snd_wr + 1'b1;
+          end
+          else if (n163_en && cpu_ab_l[15:11] == 5'b11111) begin
+            n163_addr_wr <= 1;
+            n163_cpu_din <= cpu_do_l;
+          end
+`endif
           else if (vrc6_en && cpu_ab_l[15:12] >= 4'h9 && cpu_ab_l[15:12] <= 4'hB) begin
             // VRC6: $9000-$9003 pulse1, $A000-$A002 pulse2, $B000-$B002 пила
             vrc6_wr <= 1;
@@ -2189,6 +2305,12 @@ module chipbox #(
           end else if (cpu_ab_l[15:13] == 3'b011) begin
             cpu_di <= nsf_wram_q;
             cpu_di_ready <= 1;
+`ifdef M4_HAS_HOME
+          end else if (mmc5_en && cpu_ab_l == 16'h5015) begin
+            // Статус MMC5: биты 0-1 — счётчики длины пульсов не ноль
+            cpu_di <= {6'b0, mmc5_dout[1:0]};
+            cpu_di_ready <= 1;
+`endif
           end else if (cpu_ab_l[15:8] == 8'h50) begin
             cpu_di <= nsf_stub_q;
             cpu_di_ready <= 1;
@@ -2198,6 +2320,13 @@ module chipbox #(
           end else if (cpu_ab_l >= 16'hFFFA) begin
             cpu_di <= vector_regs[cpu_ab_l[2:0] - 3'd2];
             cpu_di_ready <= 1;
+`ifdef M4_HAS_HOME
+          end else if (n163_en && cpu_ab_l[15:11] == 5'b01001) begin
+            // Порт данных N163: байт ОЗУ, автоинкремент — пульсом в чип
+            cpu_di <= n163_dout;
+            cpu_di_ready <= 1;
+            n163_data_rd <= 1;
+`endif
           end else if (cpu_ab_l[15:5] == 11'b01000000000) begin
             apu_addr_cpu <= cpu_ab_l[4:0];
             apu_cs_cpu <= 1;
@@ -2263,7 +2392,7 @@ module chipbox #(
   // GBS: SM83 + GB APU (VerilogBoy, немодифицированный) в собственном
   // клоковом домене. gb_clk — регистровый клок ~4.19 МГц (тоггл на
   // переносе фазового аккумулятора 2x частоты).
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
   reg [31:0] gb_half_phase = 0;
   reg gb_half_carry = 0;
   reg gb_clk_r = 0;
@@ -2348,8 +2477,13 @@ module chipbox #(
 
   // диагностика GBS: тики, доставленные в gb-домен, и записи SM83 в
   // звуковые реги — тогглы синхронизируются и считаются в sys (WB 0x1E)
+`ifdef M4_HAS_EXTRAS
   wire gbs_tick_seen_t;
   wire gbs_sndwr_t;
+`else
+  wire gbs_tick_seen_t = 1'b0;
+  wire gbs_sndwr_t = 1'b0;
+`endif
   reg [2:0] gbs_tick_seen_sync = 0;
   reg [2:0] gbs_sndwr_sync = 0;
   reg [15:0] gbs_ticks = 0;
@@ -2367,13 +2501,14 @@ module chipbox #(
   end
 
   // синхронизация ROM-запросов в clk-домен
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
   reg [2:0] gbs_req_sync = 0;
   always @(posedge clk) gbs_req_sync <= {gbs_req_sync[1:0], gbs_rom_req_toggle};
 `endif
 
-  // выход звука GB в clk-домен (квазистатичен на аудиочастотах)
-`ifdef M4_HAS_HOME
+  // выход звука GB в clk-домен (квазистатичен на аудиочастотах).
+  // В NES-only чипа нет: выход — константный ноль, GBS молчит.
+`ifdef M4_HAS_EXTRAS
   reg [15:0] gb_left_s1 = 0, gb_left_s = 0;
   reg [15:0] gb_right_s1 = 0, gb_right_s = 0;
   always @(posedge clk) begin
@@ -2398,6 +2533,7 @@ module chipbox #(
   wire signed [15:0] fm_snd_r;
   wire fm_sample;
 
+`ifndef M4_NES_ONLY
   jt12 fm2612 (
       .rst(chip_reset),
       .clk(clk),
@@ -2427,6 +2563,17 @@ module chipbox #(
       fm_r <= fm_snd_r;
     end
   end
+`else
+  // NES-only: YM2612 нет. fm_busy=0 — секвенсор проходит записи FM
+  // как no-op с прежними ожиданиями cen_fm, не зависая.
+  assign fm_dout = 8'd0;
+  assign fm_snd_l = 16'sd0;
+  assign fm_snd_r = 16'sd0;
+  assign fm_sample = 1'b0;
+  wire fm_busy = 1'b0;
+  wire signed [15:0] fm_l = 16'sd0;
+  wire signed [15:0] fm_r = 16'sd0;
+`endif
 
   reg sn_wr_n = 1;
   reg [7:0] sn_din = 0;
@@ -2439,6 +2586,7 @@ module chipbox #(
   reg sn_sr15 = 1'b0;
   wire sn_raw0, sn_raw1, sn_raw2, sn_raw3;
 
+`ifndef M4_NES_ONLY
   jt89 sn76489 (
       .rst(chip_reset),
       .clk(clk),
@@ -2455,6 +2603,14 @@ module chipbox #(
       .raw3(sn_raw3),
       .ready()
   );
+`else
+  // NES-only: SN76489 нет, выходы — нули (стерео-путь микшера тоже)
+  assign sn_sound = 11'sd0;
+  assign sn_raw0 = 1'b0;
+  assign sn_raw1 = 1'b0;
+  assign sn_raw2 = 1'b0;
+  assign sn_raw3 = 1'b0;
+`endif
 
   // --------------------------------------------------------------------
   // OPL3 (opl3_fpga, LGPL): регистровый клок ~12.727 МГц; CDC хост-шины
@@ -2628,8 +2784,105 @@ module chipbox #(
       .viz_out(vrc6_viz_out)
   );
 
-  wire signed [16:0] apu_wide = {2'b00, apu_sample[15:1]}
-      + {3'b000, vrc6_out, 8'b0};  // выход APU беззнаковый, VRC6 0..61 << 8
+`ifdef M4_HAS_HOME
+  // MMC5: второй APU (пульсы $5000-$5007 + PCM DAC $5011). Треугольник
+  // и шум в маске audio_channels выключены навсегда. Сброс при
+  // выключенном mmc5_en, как у VRC6: хвост не течёт в другой файл.
+  wire [15:0] mmc5_sample;
+  wire [19:0] mmc5_viz_levels;
+  APU #(
+      .SSREG_INDEX_TOP (10'd20),
+      .SSREG_INDEX_DMC1(10'd21),
+      .SSREG_INDEX_DMC2(10'd22),
+      .SSREG_INDEX_FCT (10'd23)
+  ) mmc5_apu (
+      .MMC5(1'b1),
+      .clk(clk),
+      .PHI2(nes_phi2),
+      .ce(cen_nes),
+      .reset(chip_reset || !mmc5_en),
+      .cold_reset(chip_reset || !mmc5_en),
+      .allow_us(1'b1),  // у MMC5 нет sweep-глушения ультразвука
+      .PAL(1'b0),
+      .ADDR(mmc5_apu_addr),
+      .DIN(mmc5_apu_din),
+      .RW(1'b0),
+      .CS(mmc5_cs_cpu),
+      .audio_channels({viz_exp_en[15], 1'b0, 1'b0,
+                       viz_exp_en[14], viz_exp_en[13]}),
+      .DmaData(8'd0),
+      .get_or_put(nes_odd),
+      .DmaAck(1'b0),
+      .DOUT(mmc5_dout),
+      .Sample(mmc5_sample),
+      .DmaReq(),
+      .DmaAddr(),
+      .IRQ(),
+      .get_ce(),
+      .put_ce(),
+      .viz_levels(mmc5_viz_levels),
+      .SaveStateBus_Din(64'd0),
+      .SaveStateBus_Adr(10'd0),
+      .SaveStateBus_wren(1'b0),
+      .SaveStateBus_rst(1'b0),
+      .SaveStateBus_load(1'b0),
+      .SaveStateBus_Dout()
+  );
+
+  // PCM: режим $5010 и активность DAC для viz-пика. Удержанное DC
+  // значение не должно рисоваться устойчивой нотой: уровень живёт
+  // только пока идут записи $5011 (таймер на CPU-циклах).
+  reg [7:0] mmc5_pcm_dac = 0;
+  reg [11:0] mmc5_pcm_timer = 0;
+  always @(posedge clk) begin
+    if (chip_reset || !mmc5_en) begin
+      mmc5_pcm_mode <= 0;
+      mmc5_pcm_timer <= 0;
+    end else if (mmc5_wr && mmc5_cpu_addr == 8'h10) begin
+      mmc5_pcm_mode <= mmc5_cpu_din[0];
+    end else if (mmc5_wr && mmc5_cpu_addr == 8'h11 && !mmc5_pcm_mode) begin
+      mmc5_pcm_dac <= mmc5_cpu_din;
+      mmc5_pcm_timer <= 12'd2047;
+    end else if (cen_nes && mmc5_pcm_timer != 0) begin
+      mmc5_pcm_timer <= mmc5_pcm_timer - 12'd1;
+    end
+  end
+  wire [7:0] mmc5_pcm_dev = mmc5_pcm_dac >= 8'd64
+      ? mmc5_pcm_dac - 8'd64 : 8'd64 - mmc5_pcm_dac;
+  wire [3:0] mmc5_pcm_inst = mmc5_pcm_timer == 0 ? 4'd0
+      : mmc5_pcm_dev[7:2] > 6'd15 ? 4'd15
+      : mmc5_pcm_dev[5:2] < 4'd4 ? 4'd4 : mmc5_pcm_dev[5:2];
+
+  // N163: волновой чип, сброс при выключенном n163_en и по софт-сбросу
+  // (ОЗУ чистится — см. n163.sv). Уровень очистки размаха — чтение
+  // 0x7A или запись маски 0x59, как у пиков.
+  n163 n163_i (
+      .clk(clk),
+      .cen(cen_nes),
+      .rst(chip_reset || !n163_en),
+      .addr_wr(n163_addr_wr),
+      .addr_din(n163_cpu_din),
+      .data_wr(n163_data_wr),
+      .data_din(n163_cpu_din),
+      .data_rd(n163_data_rd),
+      .data_dout(n163_dout),
+      .cur_addr(n163_cur_addr),
+      .chan_dis(~viz_exp_en[23:16]),
+      .lvl_clr(viz_peak_clr_hi || viz_peak_clr_all),
+      .snd(n163_snd),
+      .levels(n163_levels)
+  );
+`endif
+
+  // Сумма беззнаковых выходов APU/VRC6/MMC5 до общего DC-блокера.
+  // 18 бит: максимум основного APU [15:1] ~31671, MMC5 ~23270,
+  // VRC6 61<<8 — в 17 бит со знаком сумма уже не влезала.
+  wire signed [17:0] apu_wide = {3'b000, apu_sample[15:1]}
+      + {4'b0000, vrc6_out, 8'b0}  // выход APU беззнаковый, VRC6 0..61 << 8
+`ifdef M4_HAS_HOME
+      + {3'b000, mmc5_sample[15:1]}  // MMC5 в том же масштабе, что APU
+`endif
+      ;
 
   // RF5C164 — PCM дисковой приставки Mega CD. ОЗУ сэмплов в PSRAM,
   // чтения идут через общий арбитр наравне с прочими потребителями.
@@ -2642,6 +2895,7 @@ module chipbox #(
   reg rf5c_mem_valid = 0;
   wire signed [15:0] rf5c_l, rf5c_r;
 
+`ifndef M4_NES_ONLY
   rf5c164 rf5c_i (
       .clk(clk),
       .cen(cen_rf5c),
@@ -2656,6 +2910,12 @@ module chipbox #(
       .snd_l(rf5c_l),
       .snd_r(rf5c_r)
   );
+`else
+  assign rf5c_mem_addr = 16'd0;
+  assign rf5c_mem_rd = 1'b0;
+  assign rf5c_l = 16'sd0;
+  assign rf5c_r = 16'sd0;
+`endif
 
   // Дисковая приставка Famicom: волновая таблица со своим модулятором.
   // Отдельным каналом, а не подмешиванием в APU: выход у него тоже
@@ -2698,7 +2958,6 @@ module chipbox #(
       endcase
     end else if (!ay_cs_cpu_n && nsf_5b_reg < 4'd13) begin
       viz_exp_shadow[13 + {2'b0, nsf_5b_reg}] <= ay_din_cpu;
-`ifdef M4_HAS_HOME
     end else if (vrc7_cpu_wr) begin
       if (vrc7_alatch >= 8'h10 && vrc7_alatch <= 8'h15)
         viz_exp_shadow[26 + {2'b0, vrc7_alatch[2:0]}] <= vrc7_cpu_data;
@@ -2706,7 +2965,17 @@ module chipbox #(
         viz_exp_shadow[32 + {2'b0, vrc7_alatch[2:0]}] <= vrc7_cpu_data;
       else if (vrc7_alatch >= 8'h30 && vrc7_alatch <= 8'h35)
         viz_exp_shadow[38 + {2'b0, vrc7_alatch[2:0]}] <= vrc7_cpu_data;
-`endif
+    end else if (mmc5_wr) begin
+      // [44-51] $5000-$5007, [52] $5010, [53] $5011, [54] $5015
+      if (mmc5_cpu_addr <= 8'h07)
+        viz_exp_shadow[7'd44 + {4'b0, mmc5_cpu_addr[2:0]}] <= mmc5_cpu_din;
+      else if (mmc5_cpu_addr == 8'h10) viz_exp_shadow[52] <= mmc5_cpu_din;
+      else if (mmc5_cpu_addr == 8'h11) viz_exp_shadow[53] <= mmc5_cpu_din;
+      else if (mmc5_cpu_addr == 8'h15) viz_exp_shadow[54] <= mmc5_cpu_din;
+    end else if (n163_data_wr && n163_cur_addr >= 7'h40) begin
+      // [55-118] звуковое ОЗУ $40-$7F; адрес — до автоинкремента,
+      // пульс и cur_addr чип видит в том же такте, что и мы
+      viz_exp_shadow[7'd55 + {1'b0, n163_cur_addr[5:0]}] <= n163_cpu_din;
     end
   end
 
@@ -2714,8 +2983,10 @@ module chipbox #(
   // скважностью/фазой, поэтому сэмпл на 30 Гц алиасил бы в ноль;
   // пик с последнего чтения слова даёт громкость ноты. VRC7 (7-12)
   // в железе не измеряется — нули, фирмварь считает из тени.
+  // MMC5 пульсы — viz_levels второго APU, PCM — активность записей
+  // $5011, N163 — размах выхода канала (см. n163.sv).
   wire [15:0] fds_abs = fds_snd[15] ? (~fds_snd + 16'd1) : fds_snd;
-  wire [3:0] viz_exp_inst[13];
+  wire [3:0] viz_exp_inst[24];
   assign viz_exp_inst[0] = vrc6_viz_out[3:0];
   assign viz_exp_inst[1] = vrc6_viz_out[7:4];
   assign viz_exp_inst[2] = vrc6_viz_out[12:9];
@@ -2729,14 +3000,23 @@ module chipbox #(
   assign viz_exp_inst[10] = 4'd0;
   assign viz_exp_inst[11] = 4'd0;
   assign viz_exp_inst[12] = 4'd0;
-  wire viz_peak_clr_lo = stb && cyc && !we && !wb_served && addr[6:0] == 7'h5A;
-  wire viz_peak_clr_hi = stb && cyc && !we && !wb_served && addr[6:0] == 7'h5B;
-  wire viz_peak_clr_all = stb && cyc && we && !wb_served && addr[6:0] == 7'h59;
+  assign viz_exp_inst[13] = mmc5_viz_levels[3:0];   // MMC5 pulse1
+  assign viz_exp_inst[14] = mmc5_viz_levels[7:4];   // MMC5 pulse2
+  assign viz_exp_inst[15] = mmc5_pcm_inst;          // MMC5 PCM
+  assign viz_exp_inst[16] = n163_levels[3:0];
+  assign viz_exp_inst[17] = n163_levels[7:4];
+  assign viz_exp_inst[18] = n163_levels[11:8];
+  assign viz_exp_inst[19] = n163_levels[15:12];
+  assign viz_exp_inst[20] = n163_levels[19:16];
+  assign viz_exp_inst[21] = n163_levels[23:20];
+  assign viz_exp_inst[22] = n163_levels[27:24];
+  assign viz_exp_inst[23] = n163_levels[31:28];
   integer vi;
   always @(posedge clk) begin
-    for (vi = 0; vi < 13; vi = vi + 1) begin
+    for (vi = 0; vi < 24; vi = vi + 1) begin
       if (viz_peak_clr_all || (vi < 8 && viz_peak_clr_lo)
-          || (vi >= 8 && viz_peak_clr_hi))
+          || (vi >= 8 && vi < 16 && viz_peak_clr_mid)
+          || (vi >= 16 && viz_peak_clr_hi))
         viz_exp_peak[vi] <= 4'd0;
       else if (viz_exp_inst[vi] > viz_exp_peak[vi])
         viz_exp_peak[vi] <= viz_exp_inst[vi];
@@ -2753,6 +3033,7 @@ module chipbox #(
   reg pwm_wr = 0;
   wire signed [15:0] pwm_l, pwm_r;
 
+`ifndef M4_NES_ONLY
   pwm32x pwm_i (
       .clk(clk),
       .rst(chip_reset),
@@ -2762,6 +3043,10 @@ module chipbox #(
       .snd_l(pwm_l),
       .snd_r(pwm_r)
   );
+`else
+  assign pwm_l = 16'sd0;
+  assign pwm_r = 16'sd0;
+`endif
 
   // DC-блокеры для однополярных источников (AY и NES APU держат
   // постоянное смещение): y[n] = x[n] - x[n-1] + y[n-1]*(1 - 2^-11),
@@ -2785,13 +3070,24 @@ module chipbox #(
 
   reg signed [16:0] ay_hp_x = 0;
   reg signed [18:0] ay_hp_y = 0;
-  reg signed [16:0] apu_hp_x = 0;
-  reg signed [18:0] apu_hp_y = 0;
+  reg signed [17:0] apu_hp_x = 0;
+  reg signed [19:0] apu_hp_y = 0;
   reg signed [16:0] fds_hp_x = 0;
   reg signed [18:0] fds_hp_y = 0;
+`ifdef M4_HAS_HOME
+  // N163 знаковый, но плоская волна держит DC — свой блокер, как у FDS
+  reg signed [16:0] n163_hp_x = 0;
+  reg signed [18:0] n163_hp_y = 0;
+  wire signed [16:0] n163_wide = {n163_snd[15], n163_snd};
+`endif
 
   function automatic signed [15:0] sat16_19(input signed [18:0] v);
     sat16_19 = v > 32767 ? 16'd32767 : v < -32768 ? -16'd32768 : v[15:0];
+  endfunction
+
+  // Тот же насыщатель для расширенного пути APU+MMC5+VRC6 (20 бит)
+  function automatic signed [15:0] sat16_20(input signed [19:0] v);
+    sat16_20 = v > 32767 ? 16'sd32767 : v < -32768 ? 16'sh8000 : v[15:0];
   endfunction
 
   reg signed [16:0] gbl_hp_x = 0;
@@ -2820,8 +3116,11 @@ module chipbox #(
   reg signed [18:0] ws_hp_y_r = 0;
 
   wire signed [15:0] ay_hp = sat16_19(ay_hp_y);
-  wire signed [15:0] apu_hp = sat16_19(apu_hp_y);
+  wire signed [15:0] apu_hp = sat16_20(apu_hp_y);
   wire signed [15:0] fds_hp = sat16_19(fds_hp_y);
+`ifdef M4_HAS_HOME
+  wire signed [15:0] n163_hp = sat16_19(n163_hp_y);
+`endif
   wire signed [15:0] gbl_hp = sat16_19(gbl_hp_y);
   wire signed [15:0] gbr_hp = sat16_19(gbr_hp_y);
   wire signed [15:0] sid_hp = sat16_19(sid_hp_y);
@@ -2834,6 +3133,10 @@ module chipbox #(
   // «прилипает» и остаётся постоянный DC
   function automatic signed [18:0] hp_leak(input signed [18:0] y);
     hp_leak = (y >>> 11) != 0 ? (y >>> 11) : y > 0 ? 19'sd1 : y < 0 ? -19'sd1 : 19'sd0;
+  endfunction
+
+  function automatic signed [19:0] hp_leak20(input signed [19:0] y);
+    hp_leak20 = (y >>> 11) != 0 ? (y >>> 11) : y > 0 ? 20'sd1 : y < 0 ? -20'sd1 : 20'sd0;
   endfunction
 
   // У Game Boy блокер свой и круче общего: на приставке выход развязан
@@ -2911,7 +3214,7 @@ module chipbox #(
 
   wire signed [15:0] sn_wide_l = {sn_stereo_en ? sn_sum_l : sn_sound, 5'b00000};
   wire signed [15:0] sn_wide_r = {sn_stereo_en ? sn_sum_r : sn_sound, 5'b00000};
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
   // SCC моно, знаковый 11 бит -> << 5 (x32) до 16 бит
   wire signed [8:0] g_scc = {1'b0, scc_gain};
   wire signed [15:0] scc_wide = {scc_sound, 5'b00000};
@@ -2938,14 +3241,24 @@ module chipbox #(
   reg signed [25:0] ay_g;
   reg signed [25:0] apu_g, fds_g, rf5c_l_g, rf5c_r_g, opl_l_g, opl_r_g;
   reg signed [25:0] pwm_l_g = 0, pwm_r_g = 0;
-`ifdef M4_HAS_HOME
-  reg signed [25:0] gbl_g, gbr_g, sid_g;
+`ifdef M4_HAS_EXTRAS
+  reg signed [25:0] gbl_g, gbr_g;
   reg signed [25:0] upd_g;
   reg signed [25:0] ws_l_g, ws_r_g;
 `else
-  reg signed [25:0] gbl_g = 0, gbr_g = 0, sid_g = 0;
+  reg signed [25:0] gbl_g = 0, gbr_g = 0;
   reg signed [25:0] upd_g = 0;
   reg signed [25:0] ws_l_g = 0, ws_r_g = 0;
+`endif
+`ifdef M4_HAS_HOME
+  reg signed [25:0] sid_g;
+  // N163 моно с фиксированным гейном x2 (пик суммы каналов ~7.2К до
+  // блокера): отдельного регистра гейна не заводим, уровень в ряду
+  // прочих expansion-чипов, фирмварь его не крутит
+  reg signed [25:0] n163_g;
+`else
+  reg signed [25:0] sid_g = 0;
+  reg signed [25:0] n163_g = 0;
 `endif
 `ifdef M4_HAS_ARCADE
   reg signed [25:0] ym_l_g, ym_r_g, pcm_l_g, pcm_r_g, adpcm_l_g, adpcm_r_g;
@@ -2977,9 +3290,12 @@ module chipbox #(
 `endif
     rf5c_l_g <= (rf5c_l * g_rf5c) >>> 6;
     rf5c_r_g <= (rf5c_r * g_rf5c) >>> 6;
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
     gbl_g <= (gbl_hp * g_gb) >>> 6;
     gbr_g <= (gbr_hp * g_gb) >>> 6;
+`endif
+`ifdef M4_HAS_HOME
+    n163_g <= {{9{n163_hp[15]}}, n163_hp, 1'b0};
 `endif
 `ifdef M4_HAS_SID
     sid_g <= (sid_hp * g_sid) >>> 6;
@@ -2990,7 +3306,7 @@ module chipbox #(
     fm_r_g <= (fm_r * g_fm) >>> 6;
     sn_l_g <= (sn_wide_l * g_sn) >>> 6;
     sn_r_g <= (sn_wide_r * g_sn) >>> 6;
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
     scc_g <= (scc_wide * g_scc) >>> 6;
     huc_l_g <= (hucl_hp * g_huc) >>> 6;
     huc_r_g <= (hucr_hp * g_huc) >>> 6;
@@ -3009,12 +3325,12 @@ module chipbox #(
   // дальше по подотсчёту идут усреднение, насыщение, фильтры и сведение,
   // и всё это одной цепочкой от регистров гейнов до выхода давало 20 нс
   // при периоде 17.5. Задержка в один такт (17 нс) на 48 кГц незаметна.
-  wire signed [25:0] mix_l_c = ym_l_g + ay_g + pcm_l_g + adpcm_l_g + apu_g + fds_g + pwm_l_g + rf5c_l_g + gbl_g + sid_g + opl_l_g + fm_l_g + sn_l_g + scc_g + huc_l_g + upd_g + ws_l_g + okim_g + k060_l_g
+  wire signed [25:0] mix_l_c = ym_l_g + ay_g + pcm_l_g + adpcm_l_g + apu_g + fds_g + pwm_l_g + rf5c_l_g + gbl_g + sid_g + opl_l_g + fm_l_g + sn_l_g + scc_g + huc_l_g + upd_g + ws_l_g + okim_g + k060_l_g + n163_g
 `ifdef M4_HAS_SPC
     + spc_l_g
 `endif
     ;
-  wire signed [25:0] mix_r_c = ym_r_g + ay_g + pcm_r_g + adpcm_r_g + apu_g + fds_g + pwm_r_g + rf5c_r_g + gbr_g + sid_g + opl_r_g + fm_r_g + sn_r_g + scc_g + huc_r_g + upd_g + ws_r_g + okim_g + k060_r_g
+  wire signed [25:0] mix_r_c = ym_r_g + ay_g + pcm_r_g + adpcm_r_g + apu_g + fds_g + pwm_r_g + rf5c_r_g + gbr_g + sid_g + opl_r_g + fm_r_g + sn_r_g + scc_g + huc_r_g + upd_g + ws_r_g + okim_g + k060_r_g + n163_g
 `ifdef M4_HAS_SPC
     + spc_r_g
 `endif
@@ -3214,14 +3530,14 @@ module chipbox #(
         fds_hp_x <= fds_wide;
         fds_hp_y <= 0;
 `ifdef M4_HAS_HOME
+        n163_hp_x <= n163_wide;
+        n163_hp_y <= 0;
+`endif
+`ifdef M4_HAS_EXTRAS
         gbl_hp_x <= gbl_wide;
         gbl_hp_y <= 0;
         gbr_hp_x <= gbr_wide;
         gbr_hp_y <= 0;
-`ifdef M4_HAS_SID
-        sid_hp_x <= sid_wide17;
-        sid_hp_y <= 0;
-`endif
         hucl_hp_x <= huc_left;
         hucl_hp_y <= 0;
         hucr_hp_x <= huc_right;
@@ -3231,22 +3547,26 @@ module chipbox #(
         ws_hp_x_r <= {ws_r[15], ws_r};
         ws_hp_y_r <= 0;
 `endif
+`ifdef M4_HAS_SID
+        sid_hp_x <= sid_wide17;
+        sid_hp_y <= 0;
+`endif
       end else begin
       ay_hp_y <= (ay_wide - ay_hp_x) + (ay_hp_y - hp_leak(ay_hp_y));
       ay_hp_x <= ay_wide;
-      apu_hp_y <= (apu_wide - apu_hp_x) + (apu_hp_y - hp_leak(apu_hp_y));
+      apu_hp_y <= (apu_wide - apu_hp_x) + (apu_hp_y - hp_leak20(apu_hp_y));
       apu_hp_x <= apu_wide;
       fds_hp_y <= (fds_wide - fds_hp_x) + (fds_hp_y - hp_leak(fds_hp_y));
       fds_hp_x <= fds_wide;
 `ifdef M4_HAS_HOME
+      n163_hp_y <= (n163_wide - n163_hp_x) + (n163_hp_y - hp_leak(n163_hp_y));
+      n163_hp_x <= n163_wide;
+`endif
+`ifdef M4_HAS_EXTRAS
       gbl_hp_y <= (gbl_wide - gbl_hp_x) + (gbl_hp_y - hp_leak_gb(gbl_hp_y));
       gbl_hp_x <= gbl_wide;
       gbr_hp_y <= (gbr_wide - gbr_hp_x) + (gbr_hp_y - hp_leak_gb(gbr_hp_y));
       gbr_hp_x <= gbr_wide;
-`ifdef M4_HAS_SID
-      sid_hp_y <= (sid_wide17 - sid_hp_x) + (sid_hp_y - hp_leak(sid_hp_y));
-      sid_hp_x <= sid_wide17;
-`endif
       hucl_hp_y <= (huc_left - hucl_hp_x) + (hucl_hp_y - hp_leak(hucl_hp_y));
       hucl_hp_x <= huc_left;
       hucr_hp_y <= (huc_right - hucr_hp_x) + (hucr_hp_y - hp_leak(hucr_hp_y));
@@ -3255,6 +3575,10 @@ module chipbox #(
       ws_hp_x_l <= {ws_l[15], ws_l};
       ws_hp_y_r <= ({ws_r[15], ws_r} - ws_hp_x_r) + (ws_hp_y_r - hp_leak(ws_hp_y_r));
       ws_hp_x_r <= {ws_r[15], ws_r};
+`endif
+`ifdef M4_HAS_SID
+      sid_hp_y <= (sid_wide17 - sid_hp_x) + (sid_hp_y - hp_leak(sid_hp_y));
+      sid_hp_x <= sid_wide17;
 `endif
       end
       // Первый подотсчёт только запоминается, на втором выдаётся среднее.
@@ -3485,13 +3809,15 @@ module chipbox #(
 `ifdef M4_HAS_ARCADE
     okim_nmk_invalidate <= 0;
 `endif
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
     huc_wr <= 0;   // однотактовый строб: гасится там же, где взводится
-    fds_wr <= 0;
     pwm_wr <= 0;
     rf5c_wr <= 0;
     ws_reg_wr <= 0;
     ws_mem_wr <= 0;
+`endif
+`ifdef M4_HAS_HOME
+    fds_wr <= 0;
     opll_wr_seq <= 0;
     opll_ack <= 0;
 `endif
@@ -3514,7 +3840,7 @@ module chipbox #(
       ay_wr_n <= 1;
       apu_cs <= 0;
       fsm_wr_req <= 0;
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
       scc_cs_n <= 1;
       scc_wr_n <= 1;
       upd_reset_n <= 1;
@@ -3673,7 +3999,9 @@ module chipbox #(
             end
             OP_EXT: begin
               case (fifo_q[27:24])
-`ifdef M4_HAS_HOME
+                // Опкоды убранных в NES-only чипов — безобидные no-op:
+                // слово FIFO съедается, состояние остаётся S_IDLE
+`ifdef M4_HAS_EXTRAS
                 EXT_GB: begin
                   gb_ext_addr <= fifo_q[15:8];
                   gb_ext_data <= fifo_q[7:0];
@@ -3681,12 +4009,9 @@ module chipbox #(
                   gb_ext_wait <= 7'd127;
                   state <= S_GBEXT;
                 end
+`endif
+`ifdef M4_HAS_HOME
                 EXT_OPLL: state <= S_OPLL_PUSH;
-                EXT_HUC: begin
-                  huc_addr <= fifo_q[11:8];
-                  huc_din  <= fifo_q[7:0];
-                  huc_wr   <= 1;
-                end
                 // Стерео SN76489: аттенюации идут ЧЕРЕЗ ОЧЕРЕДЬ, а не
                 // прямой записью в регистр — иначе панорама опережала бы
                 // музыку на всю глубину очереди, а это десятки миллисекунд.
@@ -3698,6 +4023,13 @@ module chipbox #(
                   fds_addr <= fifo_q[15:8];
                   fds_din  <= fifo_q[7:0];
                   fds_wr   <= 1;
+                end
+`endif
+`ifdef M4_HAS_EXTRAS
+                EXT_HUC: begin
+                  huc_addr <= fifo_q[11:8];
+                  huc_din  <= fifo_q[7:0];
+                  huc_wr   <= 1;
                 end
                 EXT_PWM: begin
                   pwm_sel <= fifo_q[14:12];
@@ -3904,7 +4236,7 @@ module chipbox #(
           end
         end
 
-`ifdef M4_HAS_HOME
+`ifdef M4_HAS_EXTRAS
         S_UPD_START: begin
           if (!upd_busyn) state <= S_IDLE;
         end

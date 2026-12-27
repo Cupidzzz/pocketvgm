@@ -19,6 +19,7 @@ DEFAULT = [
     "rtl/chipbox/huc6280_psg.sv",
     "rtl/chipbox/gbsbox.sv",
     "rtl/chipbox/vrc6.sv",
+    "rtl/chipbox/n163.sv",
     "rtl/chipbox/msm6258.sv",
     "core/target/pocket/chipbox.sv",
 ]
@@ -140,14 +141,17 @@ def check_gated(path: Path) -> list[str]:
         for nm in WORD.findall(re.sub(r"\.\s*\w+\s*\(", "(", code)):
             used.setdefault(nm, set()).add(frame)
 
-    # Настоящих вариантов сборки три, а не 2^n: наверху chipbox.sv стоит
-    # `ifdef M4_SIM -> define HOME и ARCADE, `elsif M4_ARCADE -> ARCADE,
-    # иначе HOME. Перебирать сочетания вслепую значило бы ругаться на
-    # заведомо невозможное «M4_SIM без M4_HAS_HOME».
+    # Настоящих вариантов сборки четыре, а не 2^n: наверху chipbox.sv
+    # стоит `ifdef M4_SIM -> define HOME, ARCADE, SID и EXTRAS,
+    # `elsif M4_ARCADE -> ARCADE, `elsif M4_SNES -> SPC, иначе HOME +
+    # NES_ONLY (без EXTRAS). Перебирать сочетания вслепую значило бы
+    # ругаться на заведомо невозможное «M4_SIM без M4_HAS_HOME».
     combos = [
-        {"M4_SIM": True, "M4_HAS_HOME": True, "M4_HAS_ARCADE": True},
+        {"M4_SIM": True, "M4_HAS_HOME": True, "M4_HAS_ARCADE": True,
+         "M4_HAS_EXTRAS": True, "M4_HAS_SID": True},
         {"M4_ARCADE": True, "M4_HAS_ARCADE": True},
-        {"M4_HAS_HOME": True},
+        {"M4_SNES": True, "M4_HAS_SPC": True},
+        {"M4_HAS_HOME": True, "M4_NES_ONLY": True},
     ]
     gates = sorted(names)
 

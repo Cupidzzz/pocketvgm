@@ -83,6 +83,7 @@ jobs:
           ./chipbox_tb --ff-selftest
           ./chipbox_tb --vrc6-selftest
           ./chipbox_tb --viz-exp-selftest
+          ./chipbox_tb --viz-mmc5-n163-selftest
           ./chipbox_tb --nsf-selftest
           ./chipbox_tb --gbs-selftest
           ./chipbox_tb --gbs-int-selftest
