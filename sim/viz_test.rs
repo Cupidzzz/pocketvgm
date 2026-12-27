@@ -13,8 +13,7 @@ mod ui {
     pub fn viz_present() {}
 }
 
-mod viz {
-    include!("../core/lang/rust/examples/player/src/viz.rs");
-}
+#[path = "../core/lang/rust/examples/player/src/viz.rs"]
+mod viz;
 
 fn main() {}
