@@ -12,7 +12,14 @@
 //! synthesized from shadow key/volume with a short release decay;
 //! percussive patches decaying under a held key will overhang.
 //! Note style: editor blocks (solid block, light top edge, head
-//! highlight), FamiStudio-style chrome.
+//! highlight). Jungle theme (Camila-approved preview, no pitch
+//! labels): left channel panel with waveform glyph + real level
+//! bar, each lane a dark jungle scenery layer scrolling with the
+//! notes, and a small pixel soldier at the playhead/judgment line
+//! who fires on note onsets. Scenery turns off above 8 lanes so
+//! compressed lanes stay readable; panel and soldier remain while
+//! they fit. Level bars are mono (one bar per channel): the
+//! hardware exposes one level per channel, no L/R split.
 
 use crate::ui;
 
@@ -41,7 +48,6 @@ const FS_BG: u16 = rgb(0x1B, 0x1B, 0x22); // piano-roll backdrop
 const FS_LANE_A: u16 = rgb(0x21, 0x21, 0x2A); // lane band, even
 const FS_LANE_B: u16 = rgb(0x1E, 0x1E, 0x26); // lane band, odd
 const FS_PANEL: u16 = rgb(0x2C, 0x2C, 0x38); // channel panel / toolbar
-const FS_PANEL_SEL: u16 = rgb(0x3D, 0x3D, 0x52); // selected channel panel
 const FS_GRID: u16 = rgb(0x30, 0x30, 0x3E); // beat grid lines
 const FS_GRID_OCT: u16 = rgb(0x42, 0x42, 0x56); // octave lines
 const FS_TEXT: u16 = rgb(0xD8, 0xD8, 0xE2);
@@ -148,8 +154,37 @@ const COLORS_DARK: [u16; MAX_LANES] = [
 /// Layout shared by breakdown and rhythm views.
 const TOP: usize = 18; // first lane y (below toolbar)
 const LANE_GAP: usize = 2;
-const PANEL_W: usize = 42; // left channel panel width
-const PLOT_X: usize = 44; // piano-roll area starts here
+const PANEL_W: usize = 50; // left channel panel (label/wave/level)
+const PLOT_X: usize = 52; // note area starts here; breakdown roll
+                          // is COLS*2 = 208 px, ending at x=260
+
+/// Jungle theme palette: dark scenery so bright channel-colour
+/// notes keep their contrast. Lane base cycles like the preview
+/// (green, teal, green, violet, brown).
+const JUNGLE_BASE: [u16; 5] = [
+    rgb(0x17, 0x3D, 0x24),
+    rgb(0x17, 0x33, 0x3D),
+    rgb(0x1D, 0x3D, 0x1E),
+    rgb(0x2A, 0x24, 0x40),
+    rgb(0x3D, 0x2F, 0x17),
+];
+const JUNGLE_CANOPY: u16 = rgb(0x0E, 0x2A, 0x16);
+const JUNGLE_CANOPY_HI: u16 = rgb(0x1E, 0x4A, 0x2A);
+const JUNGLE_TRUNK: u16 = rgb(0x0A, 0x1F, 0x10);
+const JUNGLE_GROUND: u16 = rgb(0x24, 0x1D, 0x0E);
+const JUNGLE_GRID: u16 = rgb(0x2E, 0x4A, 0x34);
+const PANEL_BG: u16 = rgb(0x14, 0x1A, 0x22);
+const PANEL_BG_SEL: u16 = rgb(0x26, 0x30, 0x3E);
+const LEVEL_TRACK: u16 = rgb(0x2A, 0x32, 0x3E);
+
+/// Scenery only while lanes are tall enough to read notes over
+/// it. Above 8 lanes (VRC7 11, N163 13, multi-chip) lanes fall
+/// back to the plain editor bands; the panel keeps label + level
+/// bar (waveform shrinks away under 16 px lane height) and the
+/// soldier stays while the top lane is at least 14 px.
+fn jungle_on(lane_count: usize) -> bool {
+    lane_count <= 8
+}
 
 /// Layout A: every lane visible; height compresses with lane count.
 /// 5 lanes keep the original 38 px; 6-8 lanes (VRC6/FDS/5B/MMC5)
@@ -179,32 +214,116 @@ fn chrome(title: &str, mode: &str) {
     ui::text(8, ui::H - 12, "X view  L lane  Y mute  ^v song", FS_TEXT_DIM, 1);
 }
 
-/// Left channel panel: colour chip, name, mute dimming +
-/// strikethrough, selected channel highlighted.
+/// Waveform glyph shape per channel kind, for the panel.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Wave {
+    Square,
+    Triangle,
+    Saw,
+    Noise,
+    Sample,
+    Wavetable,
+    Fm,
+}
+
+fn wave_of(kind: usize) -> Wave {
+    match kind {
+        2 => Wave::Triangle,
+        3 => Wave::Noise,
+        4 | 20 => Wave::Sample,       // DMC, MMC5 PCM
+        7 => Wave::Saw,               // VRC6 saw
+        8 | 21..=28 => Wave::Wavetable, // FDS, N163
+        12..=17 => Wave::Fm,          // VRC7
+        _ => Wave::Square,            // pulses, 5B
+    }
+}
+
+/// Panel content by lane height: (waveform height, level bar
+/// height). Full panel at 5-8 lanes; 9-11 lanes keep a small
+/// waveform beside the label; 12-13 lanes label + bar only;
+/// below that just the label.
+fn panel_layout(h: usize) -> (usize, usize) {
+    if h >= 32 {
+        (h - 24, 3)
+    } else if h >= 23 {
+        (h - 16, 3)
+    } else if h >= 16 {
+        (8, 3)
+    } else if h >= 13 {
+        (0, 2)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Draw a waveform glyph in a w x h box. Shape is static per
+/// channel kind; brightness follows whether the channel is
+/// sounding right now (real level), dim when silent/muted.
+fn waveform(kind: usize, x: usize, y: usize, w: usize, h: usize, color: u16) {
+    if w < 8 || h < 4 {
+        return;
+    }
+    // Vertical position 0..=h-1 for each column, from small
+    // precomputed patterns (no per-pixel math beyond indexing).
+    let top = 0usize;
+    let bot = h - 1;
+    let mut prev: Option<usize> = None;
+    for i in 0..w {
+        let ph = i * 16 / w; // phase 0..16 across the box
+        let yy = match wave_of(kind) {
+            Wave::Square => {
+                if ph % 8 < 4 { top } else { bot }
+            }
+            Wave::Triangle => {
+                let t = ph % 8;
+                if t < 4 { bot - t * bot / 4 } else { (t - 4) * bot / 4 }
+            }
+            Wave::Saw => bot - (ph % 8) * bot / 8,
+            Wave::Noise => {
+                // Deterministic hash jitter, fixed shape.
+                let v = (i as u32).wrapping_mul(2654435761) >> 24;
+                (v as usize * h / 256).min(bot)
+            }
+            Wave::Sample => {
+                // Smooth blob: two humps.
+                const S: [usize; 16] = [2, 1, 0, 1, 2, 3, 2, 1, 1, 0, 0, 1, 2, 3, 3, 2];
+                S[ph] * bot / 3
+            }
+            Wave::Wavetable => {
+                const S: [usize; 16] = [2, 1, 1, 0, 0, 1, 1, 2, 3, 3, 3, 2, 2, 3, 3, 2];
+                S[ph] * bot / 3
+            }
+            Wave::Fm => {
+                const S: [usize; 16] = [2, 0, 1, 2, 3, 1, 0, 1, 2, 3, 2, 1, 0, 2, 3, 2];
+                S[ph] * bot / 3
+            }
+        };
+        // Connect to the previous column so square/saw edges read.
+        let (lo, hi) = match prev {
+            Some(p) if p < yy => (p, yy),
+            Some(p) => (yy, p),
+            None => (yy, yy),
+        };
+        ui::rect(x + i, y + lo, 1, hi - lo + 1, color);
+        prev = Some(yy);
+    }
+}
+
+/// Left channel panel: colour strip, abbreviation, waveform
+/// glyph, and one mono level bar from the channel's real newest
+/// level (hardware gives one level per channel, no L/R split, so
+/// a single bar instead of a faked stereo pair). Selected lane
+/// panel is lighter with a wider strip; muted lanes dim with a
+/// strikethrough label.
 fn channel_panel(viz: &Viz, lane: usize, h: usize) {
     let kind = viz.lanes[lane] as usize;
     let y0 = lane_y(lane, h);
     let muted = viz.mask >> lane & 1 == 0;
     let selected = lane == viz.selected;
-    let bg = if selected { FS_PANEL_SEL } else { FS_PANEL };
+    let bg = if selected { PANEL_BG_SEL } else { PANEL_BG };
     ui::rect(0, y0, PANEL_W, h, bg);
-    if selected {
-        ui::rect(0, y0, 3, h, COLORS[kind]);
-    }
-    // Channel colour chip (grey when muted); shrinks with the lane
-    // and is dropped entirely under 12 px (N163 + another chip, or
-    // the all-chips worst case) so the label keeps the panel width.
-    // The 8 px label is centred on the lane; below 8 px lane height
-    // it spills a row or two into the gap, still readable.
-    let label_x = if h >= 12 { 18 } else { 6 };
-    if h >= 12 {
-        let chip_h = if h >= 24 { 9 } else { h - 4 };
-        let chip_y = y0 + h / 2 - chip_h / 2;
-        let chip = if muted { MUTED_NOTE } else { COLORS[kind] };
-        ui::rect(6, chip_y, 9, chip_h, chip);
-        ui::rect(6, chip_y, 9, 2, if muted { FS_TEXT_DIM } else { COLORS_HI[kind] });
-    }
-    let label_color = if muted { FS_TEXT_DIM } else { FS_TEXT };
+    let strip = if muted { MUTED_NOTE } else { COLORS[kind] };
+    ui::rect(0, y0, if selected { 4 } else { 2 }, h, strip);
     // N163 lanes are labelled by their order among the active
     // channels (N61..), not by hardware slot: a 4-channel game
     // uses slots 4-7 but its lanes read N61-N64.
@@ -214,30 +333,190 @@ fn channel_panel(viz: &Viz, lane: usize, h: usize) {
     } else {
         LABELS[kind]
     };
-    ui::text(label_x, y0 + h / 2 - 4, label, label_color, 1);
-    if muted {
-        // Strikethrough over the name, editor-style disabled channel.
-        ui::rect(label_x, y0 + h / 2, 24, 1, FS_TEXT_DIM);
+    let level = viz.level_hold[lane]; // real level, peak-held
+    let (wave_h, bar_h) = panel_layout(h);
+    if h >= 23 {
+        // Stacked: label, waveform, level bar. Content width 32
+        // leaves the right strip of the top lane for the soldier.
+        let label_color = if muted { FS_TEXT_DIM } else { COLORS[kind] };
+        ui::text(6, y0 + 2, label, label_color, 1);
+        if muted {
+            ui::rect(6, y0 + 6, 24, 1, FS_TEXT_DIM);
+        }
+        let wave_color = if muted {
+            FS_TEXT_DIM
+        } else if level == 0 {
+            COLORS_DARK[kind]
+        } else {
+            COLORS[kind]
+        };
+        waveform(kind, 6, y0 + 12, 32, wave_h, wave_color);
+        let bar_y = y0 + h - bar_h - 2;
+        ui::rect(6, bar_y, 32, bar_h, LEVEL_TRACK);
+        let fill = level as usize * 32 / 15;
+        if fill > 0 {
+            ui::rect(6, bar_y, fill, bar_h, strip);
+        }
+    } else if h >= 13 {
+        // Compressed: label left, small waveform right (16+ px
+        // lanes), level bar along the bottom.
+        let label_color = if muted { FS_TEXT_DIM } else { COLORS[kind] };
+        ui::text(6, y0 + 1, label, label_color, 1);
+        if muted {
+            ui::rect(6, y0 + 5, 24, 1, FS_TEXT_DIM);
+        }
+        if wave_h > 0 {
+            let wave_color = if muted {
+                FS_TEXT_DIM
+            } else if level == 0 {
+                COLORS_DARK[kind]
+            } else {
+                COLORS[kind]
+            };
+            waveform(kind, 32, y0 + 1, 16, wave_h, wave_color);
+        }
+        let bar_y = y0 + h - bar_h - 1;
+        ui::rect(6, bar_y, 40, bar_h, LEVEL_TRACK);
+        let fill = level as usize * 40 / 15;
+        if fill > 0 {
+            ui::rect(6, bar_y, fill, bar_h, strip);
+        }
+    } else {
+        // Tiny lanes: label only, centred.
+        let label_color = if muted { FS_TEXT_DIM } else { FS_TEXT };
+        ui::text(6, y0 + h / 2 - 4, label, label_color, 1);
+        if muted {
+            ui::rect(6, y0 + h / 2, 24, 1, FS_TEXT_DIM);
+        }
     }
 }
 
-/// Piano-roll lane backdrop: alternating band, vertical beat grid
-/// every 15 columns, horizontal octave lines (midi % 12 == 0),
-/// centre (midi 60) line brighter.
-fn lane_grid(lane: usize, h: usize, plot_w: usize, col_px: usize, cols: usize) {
+/// Lane backdrop. Jungle theme (<= 8 lanes): dark scenery layer
+/// per lane — canopy silhouettes and trunks scrolling at parallax
+/// speed tied to the note scroll, ground strip at the bottom,
+/// faint beat grid. Above 8 lanes: plain editor bands with beat
+/// grid and octave lines, for readability. `phase` is the scroll
+/// offset in px (sign follows note movement); `col_px`/`cols`
+/// describe the note columns for the beat grid.
+fn lane_backdrop(
+    viz: &Viz,
+    lane: usize,
+    h: usize,
+    plot_w: usize,
+    col_px: usize,
+    cols: usize,
+    phase: i32,
+) {
     let y0 = lane_y(lane, h);
-    let band = if lane % 2 == 0 { FS_LANE_A } else { FS_LANE_B };
-    ui::rect(PLOT_X, y0, plot_w, h, band);
+    if !jungle_on(viz.lane_count) {
+        let band = if lane % 2 == 0 { FS_LANE_A } else { FS_LANE_B };
+        ui::rect(PLOT_X, y0, plot_w, h, band);
+        for c in (0..=cols).step_by(15) {
+            ui::rect(PLOT_X + c * col_px, y0, 1, h, FS_GRID);
+        }
+        for oct in 0..=6usize {
+            let midi = 24 + oct * 12; // 24,36,...,96
+            let y = pitch_y(y0, h, midi as i16);
+            let c = if midi == 60 { FS_GRID_OCT } else { FS_GRID };
+            ui::rect(PLOT_X, y, plot_w, 1, c);
+        }
+        ui::rect(PLOT_X, y0 + h - 1, plot_w, 1, FS_GRID);
+        return;
+    }
+    ui::rect(PLOT_X, y0, plot_w, h, JUNGLE_BASE[lane % 5]);
+    // Canopy trees: centres every 38 px, offset per lane so layers
+    // differ; ellipse spans from a normalized table (no sqrt).
+    const SPAN: [usize; 9] = [4, 9, 13, 15, 16, 15, 13, 9, 4]; // half-widths
+    let spacing = 38i32;
+    let ry = (h / 3).clamp(4, 9); // canopy half-height
+    let cy = y0 + h - ry - 3; // canopy centre, above ground strip
+    let off = (phase + lane as i32 * 17).rem_euclid(spacing);
+    let mut cx = PLOT_X as i32 - spacing + off;
+    while cx < (PLOT_X + plot_w) as i32 + spacing {
+        // Trunk first, canopy over it.
+        if cx >= PLOT_X as i32 && cx + 3 < (PLOT_X + plot_w) as i32 {
+            ui::rect(cx as usize, cy, 3, y0 + h - cy, JUNGLE_TRUNK);
+        }
+        for dy in -(ry as i32)..=(ry as i32) {
+            let i = ((dy + ry as i32) * 8 / (2 * ry as i32)) as usize;
+            let hw = SPAN[i.min(8)];
+            let y = cy as i32 + dy;
+            if y < y0 as i32 || y >= (y0 + h) as i32 {
+                continue;
+            }
+            let x0 = (cx - hw as i32).max(PLOT_X as i32);
+            let x1 = (cx + hw as i32).min((PLOT_X + plot_w) as i32);
+            if x1 > x0 {
+                let c = if i <= 2 { JUNGLE_CANOPY_HI } else { JUNGLE_CANOPY };
+                ui::rect(x0 as usize, y as usize, (x1 - x0) as usize, 1, c);
+            }
+        }
+        cx += spacing;
+    }
+    // Ground strip + faint beat grid over the scenery.
+    ui::rect(PLOT_X, y0 + h - 3, plot_w, 3, JUNGLE_GROUND);
     for c in (0..=cols).step_by(15) {
-        ui::rect(PLOT_X + c * col_px, y0, 1, h, FS_GRID);
+        ui::rect(PLOT_X + c * col_px, y0, 1, h - 3, JUNGLE_GRID);
     }
-    for oct in 0..=6usize {
-        let midi = 24 + oct * 12; // 24,36,...,96
-        let y = pitch_y(y0, h, midi as i16);
-        let c = if midi == 60 { FS_GRID_OCT } else { FS_GRID };
-        ui::rect(PLOT_X, y, plot_w, 1, c);
+}
+
+/// Pixel soldier (original 8x15 sprite) standing at the left of
+/// the playhead/judgment line in the top lane, gun pointing
+/// right. `flash` > 0 draws the muzzle flash and tracer; it is
+/// set from real note onsets (see sample()/draw_rhythm).
+const SOLDIER: [&str; 15] = [
+    ".GGGGG..",
+    "GGGGGGG.",
+    ".SSSSS..",
+    ".SSSSS..",
+    "..SSS...",
+    ".GGGGG..",
+    "GGGGGGGA",
+    "GGGGGG..",
+    ".GGGG...",
+    ".DDDD...",
+    ".DD.DD..",
+    ".DD.DD..",
+    ".DD.DD..",
+    ".DD.DD..",
+    "BB...BB.",
+];
+
+fn draw_soldier(playhead_x: usize, y0: usize, lane_h_px: usize, flash: u8) {
+    if lane_h_px < 14 || playhead_x < 12 {
+        return;
     }
-    ui::rect(PLOT_X, y0 + h - 1, plot_w, 1, FS_GRID);
+    let height = (lane_h_px - 2).min(30);
+    let width = 10usize;
+    let x0 = playhead_x - width - 2;
+    let feet = y0 + lane_h_px - 1;
+    let top = feet - height;
+    for dy in 0..height {
+        let row = SOLDIER[dy * 15 / height].as_bytes();
+        for dx in 0..width {
+            let c = match row[dx * 8 / width] {
+                b'G' => rgb(0x3F, 0x7A, 0x34),
+                b'S' => rgb(0xE8, 0xB0, 0x88),
+                b'D' => rgb(0x2C, 0x3E, 0x5A),
+                b'B' => rgb(0x1A, 0x1A, 0x1A),
+                b'A' => rgb(0xE8, 0xB0, 0x88),
+                _ => continue,
+            };
+            ui::rect(x0 + dx, top + dy, 1, 1, c);
+        }
+    }
+    // Gun: from the arm row to the playhead.
+    let gun_y = top + height * 6 / 15;
+    ui::rect(x0 + width - 3, gun_y, playhead_x - (x0 + width - 3), 2, rgb(0x22, 0x22, 0x22));
+    if flash > 0 {
+        // Muzzle flash diamond at the gun tip + tracer into the
+        // note area; longer while the flash is fresh.
+        let fx = playhead_x;
+        ui::rect(fx, gun_y - 1, 3, 4, rgb(0xFF, 0xC8, 0x40));
+        ui::rect(fx + 1, gun_y, 2, 2, 0xFFFF);
+        let tracer = if flash > 2 { 9 } else { 5 };
+        ui::rect(fx + 3, gun_y, tracer, 1, rgb(0xFF, 0x9E, 0x3C));
+    }
 }
 
 /// Y of a midi note's block centre inside a lane (24..=96 range).
@@ -347,6 +626,16 @@ pub struct Viz {
     /// a slot muted before a count dip is still muted when it
     /// returns. Absent slots stay enabled in exp_mask() regardless.
     absent_muted: u32,
+    /// Sample tick counter; drives scenery parallax scroll.
+    tick: u32,
+    /// Panel level-bar peak hold per lane (decays 1/tick), so
+    /// gated channels do not flicker the bar to empty between
+    /// beats. Still the channel's real level, just held.
+    level_hold: [u8; MAX_LANES],
+    /// Soldier muzzle-flash countdown (frames), set on note
+    /// onsets at the playhead (breakdown) or judgment line
+    /// (rhythm).
+    soldier_flash: u8,
 }
 
 /// Lane kinds in display order for an expansion byte and an N163
@@ -417,6 +706,9 @@ impl Viz {
             expansion,
             n163_count,
             absent_muted: 0,
+            tick: 0,
+            level_hold: [0; MAX_LANES],
+            soldier_flash: 0,
         }
     }
 
@@ -442,6 +734,7 @@ impl Viz {
                 let (from, to) = (slot_lane(old, s), slot_lane(count, s));
                 self.hist[to] = self.hist[from];
                 self.flash[to] = self.flash[from];
+                self.level_hold[to] = self.level_hold[from];
             }
             // Slots 8-old..8-count disappear: stash their mutes.
             for s in (8 - old)..(8 - count) {
@@ -454,6 +747,7 @@ impl Viz {
                 let (from, to) = (slot_lane(old, s), slot_lane(count, s));
                 self.hist[to] = self.hist[from];
                 self.flash[to] = self.flash[from];
+                self.level_hold[to] = self.level_hold[from];
             }
             // Slots 8-count..8-old appear: fresh history, mute
             // restored from the stash (audible if never muted).
@@ -461,6 +755,7 @@ impl Viz {
                 let lane = slot_lane(count, s);
                 self.hist[lane] = [(-1, 0); COLS];
                 self.flash[lane] = 0;
+                self.level_hold[lane] = 0;
                 if self.absent_muted >> (21 + s) & 1 == 0 {
                     new_mask |= 1 << lane;
                 }
@@ -509,6 +804,9 @@ impl Viz {
         self.hist = [[(-1, 0); COLS]; MAX_LANES];
         self.head = 0;
         self.vrc7_level = [0; 6];
+        self.soldier_flash = 0;
+        self.flash = [0; MAX_LANES];
+        self.level_hold = [0; MAX_LANES];
     }
 
     /// Sample shadow registers + real channel levels, append a column.
@@ -540,7 +838,34 @@ impl Viz {
                 self.decode_exp(kind, exp, exp_peaks)
             };
         }
+        for lane in 0..self.lane_count {
+            let v = self.hist[lane][self.head].1;
+            self.level_hold[lane] =
+                v.max(self.level_hold[lane].saturating_sub(1));
+        }
         self.head = (self.head + 1) % COLS;
+        self.tick = self.tick.wrapping_add(1);
+        // Soldier fires on a true note onset at the playhead
+        // (newest column, breakdown view). Rhythm view fires at
+        // the judgment line instead (draw_rhythm), 1.5 s later,
+        // so it must not trigger here at spawn. Muted lanes make
+        // no sound and do not fire. Beat pulses split by
+        // effective() each produce a head, so he fires per beat;
+        // bridged holds produce one head, one shot.
+        if !self.rhythm {
+            let onset = (0..self.lane_count).any(|lane| {
+                if self.mask >> lane & 1 == 0 {
+                    return false;
+                }
+                let (_, vol, is_head) = self.effective(lane, 0);
+                vol > 0 && is_head
+            });
+            if onset {
+                self.soldier_flash = 4;
+            } else {
+                self.soldier_flash = self.soldier_flash.saturating_sub(1);
+            }
+        }
     }
 
     fn decode_exp(
@@ -829,15 +1154,26 @@ impl Viz {
         ui::viz_begin_bg(FS_BG);
         chrome(title, "RHYTHM");
         let h = lane_h(self.lane_count);
-        let judge_x = 56usize;
-        let px = 4usize; // px per column; spawn at judge + 45*4 = 236
+        let judge_x = 64usize;
+        let px = 4usize; // px per column; spawn at judge + 45*4 = 244
         let plot_w = ui::W - PLOT_X - 2;
+        let mut soldier_onset = false;
         for lane in 0..self.lane_count {
             let kind = self.lanes[lane] as usize;
             let y0 = lane_y(lane, h);
             let muted = self.mask >> lane & 1 == 0;
             channel_panel(self, lane, h);
-            lane_grid(lane, h, plot_w, px, RHYTHM_TRAVEL_COLS + 4);
+            // Scenery scrolls left with the flying notes, slower
+            // (parallax): notes move 4 px/col, jungle 2 px/frame.
+            lane_backdrop(
+                self,
+                lane,
+                h,
+                plot_w,
+                px,
+                RHYTHM_TRAVEL_COLS + 4,
+                -(self.tick as i32 * 2),
+            );
             // True note head crossing the judgment line -> hit flash.
             // Re-articulated segments of a hold note are bridged by
             // effective(), so they neither flash nor break the bar;
@@ -845,6 +1181,9 @@ impl Viz {
             let (_, v_now, head_now) = self.effective(lane, RHYTHM_TRAVEL_COLS);
             if v_now > 0 && head_now {
                 self.flash[lane] = 6;
+                if !muted {
+                    soldier_onset = true;
+                }
             }
             if self.flash[lane] > 0 {
                 self.flash[lane] -= 1;
@@ -881,12 +1220,21 @@ impl Viz {
             // Judgment line on top of notes.
             ui::rect(judge_x, y0, 2, h, FS_PLAYHEAD);
         }
+        // Soldier at the judgment line fires on the same onsets
+        // that flash the lane (per beat for gated pulses).
+        if soldier_onset {
+            self.soldier_flash = 4;
+        }
+        draw_soldier(judge_x, TOP, h, self.soldier_flash);
+        if !soldier_onset {
+            self.soldier_flash = self.soldier_flash.saturating_sub(1);
+        }
         ui::viz_present();
     }
 
     pub fn draw(&self, title: &str) {
         ui::viz_begin_bg(FS_BG);
-        chrome(title, "PIANO ROLL");
+        chrome(title, "JUNGLE");
         let h = lane_h(self.lane_count);
         let plot_w = COLS * 2; // 2 px per column, ends at 252
         let col_w = 2usize;
@@ -895,7 +1243,9 @@ impl Viz {
             let y0 = lane_y(lane, h);
             let muted = self.mask >> lane & 1 == 0;
             channel_panel(self, lane, h);
-            lane_grid(lane, h, plot_w, col_w, COLS);
+            // History flows right from the playhead at 2 px/col;
+            // scenery drifts right at half that (parallax).
+            lane_backdrop(self, lane, h, plot_w, col_w, COLS, self.tick as i32);
             // Newest column at the playhead (left edge of the roll,
             // next to the channel panel), older columns extending
             // right. Hold notes bridged as in rhythm view.
@@ -916,6 +1266,9 @@ impl Viz {
                 );
             }
         }
+        // Soldier in the top lane at the playhead; flash state
+        // is driven by onsets in sample().
+        draw_soldier(PLOT_X, TOP, h, self.soldier_flash);
         // Playhead: bright line + triangle marker at the top,
         // spanning all lanes like an editor cursor.
         let lanes_h = self.lane_count * (h + LANE_GAP) - LANE_GAP;
@@ -1426,5 +1779,87 @@ mod tests {
         cols.extend_from_slice(&[(72, 12); 4]);
         let viz = history(&cols);
         assert!(viz.effective(0, 3).2);
+    }
+
+    #[test]
+    fn jungle_theme_thresholds_and_panel_layout() {
+        // Scenery on through 8 lanes (VRC6/5B/MMC5), off above.
+        assert!(jungle_on(5));
+        assert!(jungle_on(8));
+        assert!(!jungle_on(9));
+        assert!(!jungle_on(11)); // VRC7
+        assert!(!jungle_on(13)); // N163 x8
+        assert!(!jungle_on(29));
+        // Panel: full waveform+bar at 5-8 lanes, small waveform
+        // at 9-11, bar only at 12-13, label only below.
+        assert_eq!(panel_layout(lane_h(5)), (14, 3));
+        assert_eq!(panel_layout(lane_h(8)), (7, 3));
+        assert_eq!(panel_layout(lane_h(11)), (8, 3));
+        assert_eq!(panel_layout(lane_h(13)), (0, 2));
+        assert_eq!(panel_layout(lane_h(29)), (0, 0));
+        // Soldier fits the top lane through 11 lanes, not 13.
+        assert!(lane_h(11) >= 14);
+        assert!(lane_h(13) < 14);
+        // Layout bounds: panel + roll inside the 266 px screen,
+        // rhythm spawn (judge 64 + 45 cols * 4 px) too.
+        assert!(PANEL_W < PLOT_X);
+        assert!(PLOT_X + COLS * 2 <= ui::W);
+        assert!(64 + RHYTHM_TRAVEL_COLS * 4 + 4 <= ui::W);
+        // Waveform glyph per channel kind.
+        assert_eq!(wave_of(0), Wave::Square);
+        assert_eq!(wave_of(2), Wave::Triangle);
+        assert_eq!(wave_of(3), Wave::Noise);
+        assert_eq!(wave_of(4), Wave::Sample);
+        assert_eq!(wave_of(7), Wave::Saw);
+        assert_eq!(wave_of(8), Wave::Wavetable);
+        assert_eq!(wave_of(12), Wave::Fm);
+        assert_eq!(wave_of(20), Wave::Sample);
+        assert_eq!(wave_of(21), Wave::Wavetable);
+    }
+
+    /// Sample one APU column: SQ1 at A440 with the given level.
+    fn sample_sq1(viz: &mut Viz, vol: u8) {
+        let mut regs = [0u8; 22];
+        regs[2] = 253; // period lo, A440
+        viz.sample(&regs, vol as u32, &[0; 119], &[0; 24]);
+    }
+
+    #[test]
+    fn soldier_fires_on_onsets_and_beats() {
+        let mut viz = Viz::new(0);
+        // First onset fires; a constant-volume hold does not
+        // re-fire and the flash decays away.
+        sample_sq1(&mut viz, 12);
+        assert_eq!(viz.soldier_flash, 4);
+        for _ in 0..6 {
+            sample_sq1(&mut viz, 12);
+        }
+        assert_eq!(viz.soldier_flash, 0);
+        // Gated beat pulses (6,6,4 envelope, Megami Tensei II
+        // pattern) fire once per beat.
+        let mut viz = Viz::new(0);
+        let mut fires = 0;
+        let mut prev = 0;
+        for _ in 0..4 {
+            for vol in [6u8, 6, 4] {
+                sample_sq1(&mut viz, vol);
+                if viz.soldier_flash == 4 && prev != 4 {
+                    fires += 1;
+                }
+                prev = viz.soldier_flash;
+            }
+        }
+        assert_eq!(fires, 4);
+        // Muted lane onset makes no sound and does not fire.
+        let mut viz = Viz::new(0);
+        viz.mask &= !1;
+        sample_sq1(&mut viz, 12);
+        assert_eq!(viz.soldier_flash, 0);
+        // Rhythm view: no firing at spawn (sample time); firing
+        // happens at the judgment line in draw_rhythm.
+        let mut viz = Viz::new(0);
+        viz.rhythm = true;
+        sample_sq1(&mut viz, 12);
+        assert_eq!(viz.soldier_flash, 0);
     }
 }
