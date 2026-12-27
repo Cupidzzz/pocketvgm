@@ -767,10 +767,12 @@ static int viz_exp_selftest(const char* out) {
     size_t n0 = tb.pcm.size() / 2;
     double rms_on = rms(n0 / 2, n0);
     tb.wb(0x59, true, 0);                 // заглушить все expansion
-    uint64_t until = tb.cycle + (uint64_t)(0.3 * CLK_HZ);
+    // Хвосты: релиз VRC7 и разряд DC-блокеров затухают не мгновенно,
+    // меряем последнюю четверть окна глушения.
+    uint64_t until = tb.cycle + (uint64_t)(0.8 * CLK_HZ);
     while (tb.cycle < until) tb.step();
     size_t n1 = tb.pcm.size() / 2;
-    double rms_off = rms((n0 + n1) / 2, n1);
+    double rms_off = rms(n1 - (n1 - n0) / 4, n1);
     uint32_t peaks_muted = tb.wb(0x5A, false);
     // Пики не гейтятся маской: заглушённая дорожка всё равно рисуется.
     bool mute_ok = rms_on > 100 && rms_off < rms_on * 0.25
