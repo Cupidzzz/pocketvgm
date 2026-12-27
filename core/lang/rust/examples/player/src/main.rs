@@ -1339,16 +1339,22 @@ fn song_loop(
     lens: &[u32],
     gb_diag: bool,
     viz_enabled: bool,
+    viz_expansion: u8,
+    viz_title: &'static str,
     mut start_song: impl FnMut(u8),
     draw: impl Fn(u8),
 ) -> Ctl {
     let mut song = start;
+    let mut viz = viz::Viz::new(viz_expansion);
     start_song(song);
+    // Soft reset inside start_song resets chipbox masks to all-on;
+    // re-apply the viz masks so mutes survive subsong changes.
+    chipbox_write(0x56, viz.apu_mask());
+    chipbox_write(0x59, viz.exp_mask());
     draw(song);
     let mut b = Buttons::new();
     let mut shown_s = u32::MAX;
     let mut vu_last = 0u32;
-    let mut viz = viz::Viz::new();
     let mut viz_last = 0u32;
     chipbox_write(0x58, 0); // rhythm audio delay off unless enabled below
     loop {
@@ -1378,13 +1384,16 @@ fn song_loop(
                 viz_last = u32::MAX; // sample+draw immediately, no tick wait
             }
         } else if viz_enabled && viz.on && edge & BTN_L != 0 {
-            viz.selected = (viz.selected + 1) % viz::LANES;
+            viz.selected = (viz.selected + 1) % viz.lane_count;
         } else if viz_enabled && viz.on && edge & BTN_Y != 0 {
             viz.mask ^= 1 << viz.selected;
-            chipbox_write(0x56, viz.mask);
+            chipbox_write(0x56, viz.apu_mask());
+            chipbox_write(0x59, viz.exp_mask());
         } else if edge & BTN_DOWN != 0 {
             song = if song + 1 >= num_songs { 0 } else { song + 1 };
             start_song(song);
+            chipbox_write(0x56, viz.apu_mask());
+            chipbox_write(0x59, viz.exp_mask());
             viz.clear_history();
             if viz.rhythm { chipbox_write(0x58, 0b11); }
             viz_last = u32::MAX;
@@ -1392,6 +1401,8 @@ fn song_loop(
         } else if edge & BTN_UP != 0 {
             song = if song == 0 { num_songs.saturating_sub(1) } else { song - 1 };
             start_song(song);
+            chipbox_write(0x56, viz.apu_mask());
+            chipbox_write(0x59, viz.exp_mask());
             viz.clear_history();
             if viz.rhythm { chipbox_write(0x58, 0b11); }
             viz_last = u32::MAX;
@@ -1407,6 +1418,8 @@ fn song_loop(
             match held {
                 Some(Ctl::Restart) => {
                     start_song(song); // текущая подпесня заново
+                    chipbox_write(0x56, viz.apu_mask());
+                    chipbox_write(0x59, viz.exp_mask());
                     draw(song);
                 }
                 Some(ctl) => return ctl,
@@ -1419,6 +1432,8 @@ fn song_loop(
             if let Some(selected) = r {
                 song = selected;
                 start_song(song);
+                chipbox_write(0x56, viz.apu_mask());
+                chipbox_write(0x59, viz.exp_mask());
             }
             draw(song);
             shown_s = u32::MAX;
@@ -1451,6 +1466,8 @@ fn song_loop(
             }
             song += 1;
             start_song(song);
+            chipbox_write(0x56, viz.apu_mask());
+            chipbox_write(0x59, viz.exp_mask());
             viz.clear_history();
             if viz.rhythm { chipbox_write(0x58, 0b11); }
             viz_last = u32::MAX;
@@ -1471,11 +1488,29 @@ fn song_loop(
                         }
                     }
                 }
-                viz.sample(&regs, chipbox_read(0x57));
+                let mut exp = [0u8; 44];
+                let mut peaks = [0u8; 13];
+                if viz.lane_count > 5 {
+                    for w in 0..11 {
+                        let word = chipbox_read(0x5C + w);
+                        for i in 0..4 {
+                            exp[w * 4 + i] = (word >> (8 * i)) as u8;
+                        }
+                    }
+                    let lo = chipbox_read(0x5A);
+                    let hi = chipbox_read(0x5B);
+                    for i in 0..8 {
+                        peaks[i] = (lo >> (4 * i)) as u8 & 0xF;
+                    }
+                    for i in 0..5 {
+                        peaks[8 + i] = (hi >> (4 * i)) as u8 & 0xF;
+                    }
+                }
+                viz.sample(&regs, chipbox_read(0x57), &exp, &peaks);
                 if viz.rhythm {
-                    viz.draw_rhythm("2A03");
+                    viz.draw_rhythm(viz_title);
                 } else {
-                    viz.draw("2A03");
+                    viz.draw(viz_title);
                 }
             }
         }
@@ -1506,13 +1541,15 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
     let has_5b = expansion & 0x20 != 0;
     let has_vrc6 = expansion & 0x01 != 0;
     let has_vrc7 = expansion & 0x02 != 0;
-    if expansion & !(0x20 | 0x01 | 0x02) != 0 {
+    let has_fds = expansion & 0x04 != 0;
+    if expansion & !(0x20 | 0x01 | 0x02 | 0x04) != 0 {
         println!("ВНИМАНИЕ: NSF просит expansion-чипы 0x{expansion:02x} — сыграет только поддержанное");
     }
     // VRC7: 6502 пишет в $9010/$9030, транслятор переводит в OPL2 — рег
     // 0x34: [1] декод шины, [0] набор патчей VRC7; OPL3 тактуется как
     // OPL2 (3.58 МГц x4). Гейны {OPL, -, -, APU} одни на все песни.
-    chipbox_write(0x34, if has_vrc7 { 3 } else { 0 });
+    // 0x34: [0] патчи VRC7, [1] декод VRC7 $9010/$9030, [2] декод FDS
+    chipbox_write(0x34, (if has_vrc7 { 3 } else { 0 }) | (if has_fds { 4 } else { 0 }));
     if has_vrc7 {
         chipbox_write(0x14, (((3_579_545u64 * 64 / 9) << 32) / CHIPBOX_CLK_HZ) as u32);
     }
@@ -1545,6 +1582,8 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
     }
     mute_all_chips();
     chipbox_write(6, if has_5b { 64 << 8 } else { 0 });
+    // Гейн FDS тот же, что на пути VGM (калибровка по эталону: 46)
+    chipbox_write(0x31, if has_fds { 46 } else { 0 });
     // 80, не 64: на ступенчатом тесте громкости наш APU шёл ровно на
     // 4.6-5.8 дБ ниже эталона по всей шкале. Наклон внутри этого
     // разброса — разница линейного микширования у эталона и настоящего
@@ -1562,12 +1601,16 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
     let artist = core::str::from_utf8(&data[0x2E..0x4E]).unwrap_or("");
     // VRC6 включается битом 7 контрол-регистра (декод $9xxx-$Bxxx в chipbox)
     let mode: u32 = 6 | if has_vrc6 { 0x80 } else { 0 };
-    let chips = match (has_5b, has_vrc6, has_vrc7) {
-        (true, true, _) => "2A03+5B+VRC6",
-        (true, false, _) => "2A03+5B",
-        (false, true, _) => "2A03+VRC6",
-        (false, false, true) => "2A03+VRC7",
-        (false, false, false) => "2A03",
+    let chips = match (has_vrc6, has_fds, has_5b, has_vrc7) {
+        (false, false, false, false) => "2A03",
+        (true, false, false, false) => "2A03+VRC6",
+        (false, true, false, false) => "2A03+FDS",
+        (false, false, true, false) => "2A03+5B",
+        (false, false, false, true) => "2A03+VRC7",
+        (true, false, true, false) => "2A03+VRC6+5B",
+        (true, true, false, false) => "2A03+VRC6+FDS",
+        (false, true, true, false) => "2A03+FDS+5B",
+        _ => "2A03+EXP",
     };
     let draw = |s: u8| {
         ui::screen(
@@ -1582,7 +1625,8 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
     };
 
     chipbox_write(0x56, 0x1F); // viz: все каналы APU включены
-    song_loop(num_songs, song, mode, pl, Some("NSF songs"), &[], false, true, move |s| {
+    chipbox_write(0x59, 0x1FFF); // viz: все каналы expansion включены
+    song_loop(num_songs, song, mode, pl, Some("NSF songs"), &[], false, true, expansion, chips, move |s| {
         // Стаб: SEI, банки (если надо), A=песня X=0(NTSC) Y=0, JSR INIT,
         // цикл по play-тику ($5FF0), JSR PLAY
         let mut stub: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
@@ -1620,6 +1664,13 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
                 stub.extend_from_slice(&[0xA9, b, 0x8D, 0xF8 + i as u8, 0x5F]);
             }
         }
+        if has_fds {
+            // Как BIOS FDS: разрешить звуковые регистры, мастер-громкость
+            // полная, скорость огибающих $E8; драйвер INIT перепишет своё
+            stub.extend_from_slice(&[0xA9, 0x83, 0x8D, 0x23, 0x40]); // $4023
+            stub.extend_from_slice(&[0xA9, 0x00, 0x8D, 0x89, 0x40]); // $4089
+            stub.extend_from_slice(&[0xA9, 0xE8, 0x8D, 0x8A, 0x40]); // $408A
+        }
         stub.extend_from_slice(&[0xA2, 0x00, 0xA0, 0x00]); // LDX #0, LDY #0
         stub.extend_from_slice(&[0xA9, s]); // LDA #песня
         stub.extend_from_slice(&[0x20, init as u8, (init >> 8) as u8]);
@@ -1644,6 +1695,7 @@ fn nsf_play(data: &[u8], pl: &PlayCtx) -> Ctl {
         ctrl_reset(); // сброс чипов
         // гейны заново: стоп (hold) их глушит
         chipbox_write(6, if has_5b { 64 << 8 } else { 0 });
+        chipbox_write(0x31, if has_fds { 46 } else { 0 });
         chipbox_write(0xC, mix_c);
         chipbox_write(0x15, 0);
         ctrl_mode(mode); // nsf_mode | cpu_run (| vrc6_en)
@@ -1746,7 +1798,7 @@ fn gbs_play(data: &[u8], pl: &PlayCtx) -> Ctl {
         );
     };
 
-    song_loop(num_songs, song, 0xC, pl, Some("GBS songs"), &[], true, false, move |s| {
+    song_loop(num_songs, song, 0xC, pl, Some("GBS songs"), &[], true, false, 0, "GBS", move |s| {
         // Стаб: $00-$60 — RST/IRQ-трамплины JP LOAD+n (GBS-спека: драйверы
         // зовут RST как подпрограммы по LOAD+n — Metal Masters и др.);
         // тело на $00A0 (бут-инъекция железа приводит PC туда с $0000)
@@ -1958,7 +2010,7 @@ fn sid_play(data: &[u8], pl: &PlayCtx) -> Ctl {
         );
     };
 
-    song_loop(num_songs, start_song, 0x14, pl, None, &lens, false, false, move |s| {
+    song_loop(num_songs, start_song, 0x14, pl, None, &lens, false, false, 0, "SID", move |s| {
         ctrl_mode(0); // остановить CPU
 
         // чистый образ: нули + данные + стаб + векторы

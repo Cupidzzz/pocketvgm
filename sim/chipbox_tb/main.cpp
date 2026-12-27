@@ -704,6 +704,85 @@ static int vrc6_selftest(const char* out, double seconds) {
     return ok ? 0 : 1;
 }
 
+// Viz expansion: тень регистров (0x5C+), пиковые уровни (0x5A) и
+// поканальное глушение маской 0x59 для VRC6/FDS/5B/VRC7 из NSF.
+static int viz_exp_selftest(const char* out) {
+    static const uint8_t prog[] = {
+        0xA9, 0x4F, 0x8D, 0x00, 0x90, 0xA9, 0xFD, 0x8D, 0x01, 0x90, 0xA9, 0x80,
+        0x8D, 0x02, 0x90, 0xA9, 0x00, 0x8D, 0x00, 0xC0, 0xA9, 0x7F, 0x8D, 0x00,
+        0xE0, 0xA9, 0x07, 0x8D, 0x00, 0xC0, 0xA9, 0x3E, 0x8D, 0x00, 0xE0, 0xA9,
+        0x08, 0x8D, 0x00, 0xC0, 0xA9, 0x0F, 0x8D, 0x00, 0xE0, 0xA9, 0x83, 0x8D,
+        0x23, 0x40, 0xA9, 0x80, 0x8D, 0x89, 0x40, 0xA9, 0x00, 0x8D, 0x40, 0x40,
+        0xA9, 0x0C, 0x8D, 0x44, 0x40, 0xA9, 0x18, 0x8D, 0x48, 0x40, 0xA9, 0x24,
+        0x8D, 0x4C, 0x40, 0xA9, 0x30, 0x8D, 0x50, 0x40, 0xA9, 0x3A, 0x8D, 0x54,
+        0x40, 0xA9, 0x3F, 0x8D, 0x58, 0x40, 0xA9, 0x3A, 0x8D, 0x5C, 0x40, 0xA9,
+        0x30, 0x8D, 0x60, 0x40, 0xA9, 0x24, 0x8D, 0x64, 0x40, 0xA9, 0x18, 0x8D,
+        0x68, 0x40, 0xA9, 0x0C, 0x8D, 0x6C, 0x40, 0xA9, 0x00, 0x8D, 0x70, 0x40,
+        0xA9, 0x00, 0x8D, 0x74, 0x40, 0xA9, 0x00, 0x8D, 0x78, 0x40, 0xA9, 0x00,
+        0x8D, 0x7C, 0x40, 0xA9, 0xA0, 0x8D, 0x80, 0x40, 0xA9, 0x07, 0x8D, 0x82,
+        0x40, 0xA9, 0x04, 0x8D, 0x83, 0x40, 0xA9, 0x00, 0x8D, 0x89, 0x40, 0xA9,
+        0x30, 0x8D, 0x10, 0x90, 0xA9, 0x10, 0x8D, 0x30, 0x90, 0xA9, 0x10, 0x8D,
+        0x10, 0x90, 0xA9, 0x22, 0x8D, 0x30, 0x90, 0xA9, 0x20, 0x8D, 0x10, 0x90,
+        0xA9, 0x19, 0x8D, 0x30, 0x90, 0x60,
+    };
+    static const uint8_t stub[] = {
+        0x78, 0x20, 0x00, 0x80, 0x4C, 0x04, 0x50, 0x40,
+    };
+    static const uint8_t vecs[6] = {0x07, 0x50, 0x00, 0x50, 0x07, 0x50};
+
+    Tb tb;
+    mute_all(tb);
+    tb.wb(6, true, 64 << 8);              // AY (5B) gain
+    tb.wb(0xC, true, 80 | (11 << 24));    // APU+VRC6, OPL (VRC7)
+    tb.wb(0x31, true, 46);                // FDS gain
+    tb.wb(0x34, true, 7);                 // VRC7 патчи+декод, FDS декод
+    tb.wb(0x14, true, (uint32_t)((3579545.0 * 64 / 9) / CLK_HZ * 4294967296.0));
+    tb.wb(0xB, true, (uint32_t)(1789773.0 / CLK_HZ * 4294967296.0 + 0.5));
+    tb.wb(0xF, true, (uint32_t)(60.0 / CLK_HZ * 4294967296.0 + 0.5));
+
+    tb.wb(8, true, 0x700000);
+    for (size_t i = 0; i < sizeof prog; i += 2)
+        tb.wb(9, true, prog[i] | (i + 1 < sizeof prog ? prog[i+1] << 8 : 0));
+    for (size_t i = 0; i < sizeof stub; i++) tb.wb(0xD, true, i << 8 | stub[i]);
+    for (size_t i = 0; i < 6; i++) tb.wb(0xE, true, i << 8 | vecs[i]);
+
+    tb.wb(2, true, 1);
+    for (int i = 0; i < 2048; i++) tb.step();
+    tb.wb(2, true, 0x86); // nsf_mode | cpu_run | vrc6_en
+    while (tb.cycle < (uint64_t)(0.4 * CLK_HZ)) tb.step();
+
+    uint32_t sh0 = tb.wb(0x5C, false);    // VRC6 p1 {ctrl,lo,hi} + p2 ctrl
+    uint32_t sh3 = tb.wb(0x5F, false);    // FDS $4089, 5B период A lo/hi
+    uint32_t peaks = tb.wb(0x5A, false);
+    auto nib = [&](int ch) { return (peaks >> (4 * ch)) & 0xF; };
+    bool shadow_ok = (sh0 & 0xFFFFFF) == 0x80FD4F && ((sh3 >> 8) & 0xFF) == 127;
+    bool peaks_ok = nib(0) == 15 && nib(3) > 0 && nib(4) > 0;
+    fprintf(stderr, "viz-exp: shadow0=%08x shadow3=%08x peaks=%08x\n", sh0, sh3, peaks);
+
+    auto rms = [&](size_t from, size_t to) {
+        double acc = 0;
+        for (size_t i = from; i < to; i++) acc += (double)tb.pcm[2*i] * tb.pcm[2*i];
+        return sqrt(acc / std::max<size_t>(1, to - from));
+    };
+    size_t n0 = tb.pcm.size() / 2;
+    double rms_on = rms(n0 / 2, n0);
+    tb.wb(0x59, true, 0);                 // заглушить все expansion
+    uint64_t until = tb.cycle + (uint64_t)(0.3 * CLK_HZ);
+    while (tb.cycle < until) tb.step();
+    size_t n1 = tb.pcm.size() / 2;
+    double rms_off = rms((n0 + n1) / 2, n1);
+    uint32_t peaks_muted = tb.wb(0x5A, false);
+    // Пики не гейтятся маской: заглушённая дорожка всё равно рисуется.
+    bool mute_ok = rms_on > 100 && rms_off < rms_on * 0.25
+        && (peaks_muted & 0xF) == 15;
+    fprintf(stderr, "viz-exp: rms on=%.0f off=%.0f peaks_muted=%08x -> %s\n",
+            rms_on, rms_off, peaks_muted,
+            (shadow_ok && peaks_ok && mute_ok) ? "OK" : "FAIL");
+    uint32_t rate = (uint32_t)((double)tb.pcm.size() / 2 / (tb.cycle / CLK_HZ) + 0.5);
+    write_wav_file(out, tb.pcm, rate);
+    return (shadow_ok && peaks_ok && mute_ok) ? 0 : 1;
+}
+
 // Селфтест GBS: SM83 играет пульс на GB APU, PLAY повышает частоту.
 // В симуляции gb_clk замедлен до ~1 МГц (клок сима всего 8 МГц).
 static int gbs_selftest(const char* out, double seconds) {
@@ -1901,6 +1980,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--ff-release-selftest")) { return ff_release_selftest(); }
         else if (!strcmp(argv[i], "--ff-selftest")) { return ff_selftest(); }
         else if (!strcmp(argv[i], "--vrc6-selftest")) { return vrc6_selftest(out, 1.0); }
+        else if (!strcmp(argv[i], "--viz-exp-selftest")) { return viz_exp_selftest(out); }
         else if (!strcmp(argv[i], "--huc-selftest")) { return huc_selftest(out, max_seconds > 0 ? max_seconds : 1.0); }
         else if (!strcmp(argv[i], "--scc-selftest")) { return scc_selftest(out, 1.0); }
         else if (!strcmp(argv[i], "--okim-selftest")) { return okim_selftest(out, 1.0); }

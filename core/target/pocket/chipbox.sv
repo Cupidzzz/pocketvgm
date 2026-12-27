@@ -68,6 +68,19 @@
 //            через кольцо в PSRAM (байт 0x200000, свободно в NSF-режиме),
 //            [1] сброс кольца (flush). Чтение: {fill[17:0], primed, en}.
 //            Пока кольцо не заполнилось на глубину задержки — тишина.
+//   0x59 RW — viz expansion: маска включения каналов [12:0]
+//            {VRC7 ch5..0, 5B C,B,A, FDS, VRC6 saw,p2,p1}, сброс — все 1.
+//            Глушит на микшере (VRC6/FDS/5B) и key-гейтом (VRC7).
+//   0x5A/0x5B R — viz expansion: пиковые уровни каналов по 4 бита
+//            (0x5A: каналы 0-7, 0x5B: каналы 8-12 в том же порядке бит,
+//            что 0x59), пик с последнего чтения слова; чтение очищает.
+//            VRC7 в железе не измеряется (OPL3 общий) — там нули,
+//            фирмварь считает уровень из тени key/volume.
+//   0x5C-0x66 R — viz expansion: тень регистров, 44 байта по 4 в слове:
+//            [0-8] VRC6 p1/p2/saw {ctrl/rate, per_lo, per_hi|en},
+//            [9-12] FDS $4080,$4082,$4083,$4089,
+//            [13-25] 5B регистры AY $00-$0C,
+//            [26-43] VRC7 $10-15,$20-25,$30-35.
 //
 // Режим GBS (бит 3 регистра 0x2, запуск — бит 2, как NSF): SM83 + GB APU
 // (gbsbox, свой клоковый домен ~4.19 МГц); GBS-данные в том же регионе
@@ -366,6 +379,18 @@ module chipbox #(
   reg [7:0] viz_shadow[22];
   reg [4:0] viz_chan_en = 5'b11111;
   wire [19:0] apu_viz_levels; // из APU, читается словом 0x57
+  // Viz expansion (VRC6/FDS/5B/VRC7): маска, тень регистров и пиковые
+  // уровни каналов. Порядок каналов везде один: 0 VRC6 p1, 1 VRC6 p2,
+  // 2 VRC6 saw, 3 FDS, 4-6 5B A/B/C, 7-12 VRC7 ch0-5.
+  reg [12:0] viz_exp_en = 13'h1FFF;
+  reg [7:0] viz_exp_shadow[44];
+  reg [3:0] viz_exp_peak[13];
+  // Записи FDS от 6502 (NSF): $4023/$4040-$4097, пульс из CPU-декодера;
+  // мультиплексор с секвенсором — у инстанса fds ниже.
+  reg fds_cpu_wr = 0;
+  reg [7:0] fds_cpu_addr = 0;
+  reg [7:0] fds_cpu_din = 0;
+  reg fds_nsf_en = 0;
   // Rhythm-режим viz: задержка выходного аудио на DLY_SAMPLES сэмплов,
   // чтобы ноты на экране долетали до линии суждения ровно когда их слышно.
   // Кольцо стерео-сэмплов в PSRAM: 131072 сэмпла по 2 слова с байта
@@ -1018,6 +1043,7 @@ module chipbox #(
             if (data_write[0]) begin
               wr_ptr <= 0;
               viz_chan_en <= 5'b11111;
+              viz_exp_en <= 13'h1FFF;
               dly_en <= 0;
               dly_flush_t <= ~dly_flush_t;
             end
@@ -1062,7 +1088,7 @@ module chipbox #(
           6'h37: pwm_gain <= data_write[7:0];
           6'h32: rf5c_gain <= data_write[7:0];
           6'h33: rf5c_phase_inc <= data_write;
-          6'h34: {vrc7_nsf_en, opll_set} <= data_write[1:0];
+          6'h34: {fds_nsf_en, vrc7_nsf_en, opll_set} <= data_write[2:0];
           6'h38: upd_phase_inc <= data_write;
           6'h39: upd_gain <= data_write[7:0];
           6'h3A: ws_phase_inc <= data_write;
@@ -1114,6 +1140,7 @@ module chipbox #(
             end
           end
           7'h56: viz_chan_en <= data_write[4:0];
+          7'h59: viz_exp_en <= data_write[12:0];
           7'h58: begin
             dly_en <= data_write[0];
             if (data_write[1] || data_write[0] != dly_en)
@@ -1196,6 +1223,22 @@ module chipbox #(
           7'h56: data_read <= {27'b0, viz_chan_en};
           7'h57: data_read <= {12'b0, apu_viz_levels};
           7'h58: data_read <= {12'b0, dly_fill, dly_primed, dly_en};
+          7'h59: data_read <= {19'b0, viz_exp_en};
+          7'h5A: data_read <= {viz_exp_peak[7], viz_exp_peak[6], viz_exp_peak[5], viz_exp_peak[4],
+                              viz_exp_peak[3], viz_exp_peak[2], viz_exp_peak[1], viz_exp_peak[0]};
+          7'h5B: data_read <= {12'b0, viz_exp_peak[12], viz_exp_peak[11], viz_exp_peak[10],
+                              viz_exp_peak[9], viz_exp_peak[8]};
+          7'h5C: data_read <= {viz_exp_shadow[3], viz_exp_shadow[2], viz_exp_shadow[1], viz_exp_shadow[0]};
+          7'h5D: data_read <= {viz_exp_shadow[7], viz_exp_shadow[6], viz_exp_shadow[5], viz_exp_shadow[4]};
+          7'h5E: data_read <= {viz_exp_shadow[11], viz_exp_shadow[10], viz_exp_shadow[9], viz_exp_shadow[8]};
+          7'h5F: data_read <= {viz_exp_shadow[15], viz_exp_shadow[14], viz_exp_shadow[13], viz_exp_shadow[12]};
+          7'h60: data_read <= {viz_exp_shadow[19], viz_exp_shadow[18], viz_exp_shadow[17], viz_exp_shadow[16]};
+          7'h61: data_read <= {viz_exp_shadow[23], viz_exp_shadow[22], viz_exp_shadow[21], viz_exp_shadow[20]};
+          7'h62: data_read <= {viz_exp_shadow[27], viz_exp_shadow[26], viz_exp_shadow[25], viz_exp_shadow[24]};
+          7'h63: data_read <= {viz_exp_shadow[31], viz_exp_shadow[30], viz_exp_shadow[29], viz_exp_shadow[28]};
+          7'h64: data_read <= {viz_exp_shadow[35], viz_exp_shadow[34], viz_exp_shadow[33], viz_exp_shadow[32]};
+          7'h65: data_read <= {viz_exp_shadow[39], viz_exp_shadow[38], viz_exp_shadow[37], viz_exp_shadow[36]};
+          7'h66: data_read <= {viz_exp_shadow[43], viz_exp_shadow[42], viz_exp_shadow[41], viz_exp_shadow[40]};
           7'h41: data_read <= {30'b0, sleep_req_t};
 `ifdef M4_HAS_SPC
           7'h42: data_read <= {15'b0, spc_load_addr};
@@ -1446,6 +1489,7 @@ module chipbox #(
   reg [3:0] ay_addr = 0;
   reg [7:0] ay_din = 0;
   wire [9:0] ay_sound;
+  wire [7:0] ay_a, ay_b, ay_c;  // поканальные выходы для viz 5B
 
   // NSF Sunsoft 5B: 6502 пишет $C000 (выбор регистра) / $E000 (данные)
   reg [3:0] nsf_5b_reg = 0;
@@ -1469,9 +1513,9 @@ module chipbox #(
       .sel(1'b1),
       .dout(),
       .sound(ay_sound),
-      .A(),
-      .B(),
-      .C(),
+      .A(ay_a),
+      .B(ay_b),
+      .C(ay_c),
       .sample(),
       .IOA_in(8'h0),
       .IOA_out(),
@@ -1954,6 +1998,7 @@ module chipbox #(
     if (play_tick_carry) play_pending <= 1;
 
     vrc6_wr <= 0;
+    fds_cpu_wr <= 0;
 `ifdef M4_HAS_HOME
     vrc7_cpu_wr <= 0;
 `endif
@@ -2092,6 +2137,14 @@ module chipbox #(
             p_acks <= p_acks + 1'b1;
           end
           else if (cpu_ab_l[15:3] == 13'b0101111111111) nsf_banks[cpu_ab_l[2:0]] <= cpu_do_l;
+          // FDS: $4023 (io enable) и звуковые $4040-$4097
+          else if (fds_nsf_en && (cpu_ab_l == 16'h4023
+                   || (cpu_ab_l >= 16'h4040 && cpu_ab_l <= 16'h4097))) begin
+            fds_cpu_wr <= 1;
+            fds_cpu_addr <= cpu_ab_l[7:0];
+            fds_cpu_din <= cpu_do_l;
+            snd_wr <= snd_wr + 1'b1;
+          end
 `ifdef M4_HAS_HOME
           // VRC7: $9010 — адрес регистра OPLL, $9030 — данные
           else if (vrc7_nsf_en && cpu_ab_l[15:12] == 4'h9 && cpu_ab_l[5:4] == 2'b01)
@@ -2471,6 +2524,7 @@ module chipbox #(
       .clk(clk),
       .rst(chip_reset),
       .vrc7(opll_set),
+      .chan_dis(~viz_exp_en[12:7]),
       .wr(opll_wr_seq | vrc7_cpu_wr),
       .addr(vrc7_cpu_wr ? vrc7_alatch : opll_addr_seq),
       .data(vrc7_cpu_wr ? vrc7_cpu_data : opll_data_seq),
@@ -2529,12 +2583,19 @@ module chipbox #(
   reg sub_phase = 0;
   wire sub_tick = sub_cnt == SUB_CNT_W'(SUB_DIV - 1);
 
-  wire signed [16:0] ay_wide = {2'b00, ay_sound, 5'b00000};
+  // Сумма каналов AY с viz-маской 5B (биты 4-6 регистра 0x59);
+  // при всех включённых каналах равна ay_sound.
+  wire [9:0] ay_gated = viz_exp_en[6:4] == 3'b111 ? ay_sound
+                      : (viz_exp_en[4] ? {2'b0, ay_a} : 10'd0)
+                      + (viz_exp_en[5] ? {2'b0, ay_b} : 10'd0)
+                      + (viz_exp_en[6] ? {2'b0, ay_c} : 10'd0);
+  wire signed [16:0] ay_wide = {2'b00, ay_gated, 5'b00000};
 `ifdef M4_HAS_ARCADE
   wire signed [15:0] adpcm_wide = {adpcm_sound, 4'b0000};
 `endif
   // VRC6 подмешивается к APU до общего DC-блокера (оба однополярные)
   wire [5:0] vrc6_out;
+  wire [12:0] vrc6_viz_out;
 
   vrc6 vrc6_i (
       .clk(clk),
@@ -2544,7 +2605,9 @@ module chipbox #(
       .blk(vrc6_blk),
       .rsel(vrc6_rsel),
       .din(vrc6_din),
-      .out(vrc6_out)
+      .chan_dis(~viz_exp_en[2:0]),
+      .out(vrc6_out),
+      .viz_out(vrc6_viz_out)
   );
 
   wire signed [16:0] apu_wide = {2'b00, apu_sample[15:1]}
@@ -2584,16 +2647,82 @@ module chipbox #(
   reg [7:0] fds_din = 0;
   reg fds_wr = 0;
   wire signed [15:0] fds_snd;
+  // NSF: 6502 пишет $4023/$4040-$4097 напрямую (fds_cpu_*), VGM —
+  // через секвенсор (fds_*); источники не пересекаются по режимам.
+  wire fds_wr_mux = fds_wr | fds_cpu_wr;
+  wire [7:0] fds_addr_mux = fds_cpu_wr ? fds_cpu_addr : fds_addr;
+  wire [7:0] fds_din_mux = fds_cpu_wr ? fds_cpu_din : fds_din;
 
   fds fds_i (
       .clk(clk),
       .cen(cen_nes),
       .rst(chip_reset),
-      .wr(fds_wr),
-      .addr(fds_addr),
-      .din(fds_din),
+      .wr(fds_wr_mux),
+      .addr(fds_addr_mux),
+      .din(fds_din_mux),
       .snd(fds_snd)
   );
+
+  // Viz expansion: тень регистров (карта байтов — у регистра 0x5C в
+  // шапке). Один always на все источники: массив нельзя писать из
+  // нескольких блоков. Источники по режимам не пересекаются.
+  always @(posedge clk) begin
+    if (vrc6_wr && vrc6_rsel < 2'd3) begin
+      viz_exp_shadow[vrc6_blk * 3 + vrc6_rsel] <= vrc6_din;
+    end else if (fds_wr_mux) begin
+      case (fds_addr_mux)
+        8'h80: viz_exp_shadow[9] <= fds_din_mux;
+        8'h82: viz_exp_shadow[10] <= fds_din_mux;
+        8'h83: viz_exp_shadow[11] <= fds_din_mux;
+        8'h89: viz_exp_shadow[12] <= fds_din_mux;
+        default: ;
+      endcase
+    end else if (!ay_cs_cpu_n && nsf_5b_reg < 4'd13) begin
+      viz_exp_shadow[13 + {2'b0, nsf_5b_reg}] <= ay_din_cpu;
+`ifdef M4_HAS_HOME
+    end else if (vrc7_cpu_wr) begin
+      if (vrc7_alatch >= 8'h10 && vrc7_alatch <= 8'h15)
+        viz_exp_shadow[26 + {2'b0, vrc7_alatch[2:0]}] <= vrc7_cpu_data;
+      else if (vrc7_alatch >= 8'h20 && vrc7_alatch <= 8'h25)
+        viz_exp_shadow[32 + {2'b0, vrc7_alatch[2:0]}] <= vrc7_cpu_data;
+      else if (vrc7_alatch >= 8'h30 && vrc7_alatch <= 8'h35)
+        viz_exp_shadow[38 + {2'b0, vrc7_alatch[2:0]}] <= vrc7_cpu_data;
+`endif
+    end
+  end
+
+  // Viz expansion: пиковые уровни. Мгновенные выходы каналов гейтятся
+  // скважностью/фазой, поэтому сэмпл на 30 Гц алиасил бы в ноль;
+  // пик с последнего чтения слова даёт громкость ноты. VRC7 (7-12)
+  // в железе не измеряется — нули, фирмварь считает из тени.
+  wire [15:0] fds_abs = fds_snd[15] ? (~fds_snd + 16'd1) : fds_snd;
+  wire [3:0] viz_exp_inst[13];
+  assign viz_exp_inst[0] = vrc6_viz_out[3:0];
+  assign viz_exp_inst[1] = vrc6_viz_out[7:4];
+  assign viz_exp_inst[2] = vrc6_viz_out[12:9];
+  assign viz_exp_inst[3] = fds_abs[15:7] > 9'd15 ? 4'd15 : fds_abs[10:7];
+  assign viz_exp_inst[4] = ay_a[7:4];
+  assign viz_exp_inst[5] = ay_b[7:4];
+  assign viz_exp_inst[6] = ay_c[7:4];
+  assign viz_exp_inst[7] = 4'd0;
+  assign viz_exp_inst[8] = 4'd0;
+  assign viz_exp_inst[9] = 4'd0;
+  assign viz_exp_inst[10] = 4'd0;
+  assign viz_exp_inst[11] = 4'd0;
+  assign viz_exp_inst[12] = 4'd0;
+  wire viz_peak_clr_lo = stb && cyc && !we && !wb_served && addr[6:0] == 7'h5A;
+  wire viz_peak_clr_hi = stb && cyc && !we && !wb_served && addr[6:0] == 7'h5B;
+  wire viz_peak_clr_all = stb && cyc && we && !wb_served && addr[6:0] == 7'h59;
+  integer vi;
+  always @(posedge clk) begin
+    for (vi = 0; vi < 13; vi = vi + 1) begin
+      if (viz_peak_clr_all || (vi < 8 && viz_peak_clr_lo)
+          || (vi >= 8 && viz_peak_clr_hi))
+        viz_exp_peak[vi] <= 4'd0;
+      else if (viz_exp_inst[vi] > viz_exp_peak[vi])
+        viz_exp_peak[vi] <= viz_exp_inst[vi];
+    end
+  end
 
   // PWM Sega 32X: 12-битный ЦАП, вся музыка 32X идёт через него. Своего
   // DC-блокера нет намеренно — эталон тоже без него, а постоянную
@@ -2820,7 +2949,7 @@ module chipbox #(
     adpcm_r_g <= (adpcm_r * g_adpcm) >>> 6;
 `endif
     apu_g <= (apu_hp * g_apu) >>> 6;
-    fds_g <= (fds_hp * g_fds) >>> 6;
+    fds_g <= viz_exp_en[3] ? (fds_hp * g_fds) >>> 6 : 26'sd0;
     pwm_l_g <= (pwm_l * g_pwm) >>> 6;
     pwm_r_g <= (pwm_r * g_pwm) >>> 6;
 `ifdef M4_SIM

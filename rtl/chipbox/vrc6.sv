@@ -10,7 +10,12 @@ module vrc6 (
     input wire [1:0] blk,     // 0=$9xxx (pulse1), 1=$Axxx (pulse2), 2=$Bxxx (saw)
     input wire [1:0] rsel,    // младшие биты адреса (регистр 0-3)
     input wire [7:0] din,
-    output wire [5:0] out
+    // viz: биты отключения каналов {saw, pulse2, pulse1} для микшера;
+    // 0 = все включены (стоковое поведение). viz_out — НЕзаглушённые
+    // выходы каналов {saw[4:0], pulse2[3:0], pulse1[3:0]} для уровней.
+    input wire [2:0] chan_dis,
+    output wire [5:0] out,
+    output wire [12:0] viz_out
 );
 
   // $9003: [0] halt, [1] клок пульсов/пилы x16, [2] x256
@@ -127,6 +132,9 @@ module vrc6 (
       ? p_ctrl[1][3:0] : 4'd0;
   wire [4:0] s_out = s_en ? s_acc[7:3] : 5'd0;
 
-  assign out = {2'b0, p_out0} + {2'b0, p_out1} + {1'b0, s_out};
+  assign viz_out = {s_out, p_out1, p_out0};
+  assign out = (chan_dis[0] ? 6'd0 : {2'b0, p_out0})
+             + (chan_dis[1] ? 6'd0 : {2'b0, p_out1})
+             + (chan_dis[2] ? 6'd0 : {1'b0, s_out});
 
 endmodule

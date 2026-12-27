@@ -33,6 +33,7 @@ module opll2opl (
     input  wire       clk,
     input  wire       rst,
     input  wire       vrc7,       // 1: набор патчей VRC7, 6 каналов; 0: YM2413
+    input  wire [5:0] chan_dis,   // viz: отключённые каналы VRC7 (0 = все вкл)
     input  wire       wr,         // запись регистра OPLL (строб 1 такт)
     input  wire [7:0] addr,
     input  wire [7:0] data,
@@ -225,6 +226,8 @@ module opll2opl (
   reg [12:0] mask = 0;
   reg        multi = 0;       // обход всех каналов с пользовательским патчем
   reg        rhy_all = 0;     // обход каналов 6-8 при смене режима ритма
+  reg        mute_sweep = 0;  // обход каналов 0-5 при смене chan_dis (viz mute)
+  reg [5:0]  dis_r = 0;       // применённая маска chan_dis
   reg [3:0]  ch = 0;
   reg [3:0]  k = 0;
   reg [1:0]  init_step = 0;
@@ -241,11 +244,13 @@ module opll2opl (
   wire [4:0] smod = slot_of(ch);
   wire [4:0] scar = smod + 5'd3;
   wire [3:0] rvol = ch == 4'd7 ? rvol_hh : rvol_tom;
-  wire       held = key[ch] || rhy_ch;   // клавиша считается нажатой
+  wire       muted_ch = vrc7 && ch < 4'd6 && chan_dis[ch[2:0]];
+  wire       held = (key[ch] && !muted_ch) || rhy_ch;   // клавиша нажата и не заглушена
 
   // Канал участвует в обходе
-  wire ch_sel = !multi || rhy_all || (inst[ch] == 4'd0 && !rhy_ch);
-  wire ch_last = ch == nch - 1'b1 || (rhy_all && ch == 4'd8);
+  wire ch_sel = !multi || rhy_all || mute_sweep || (inst[ch] == 4'd0 && !rhy_ch);
+  wire ch_last = mute_sweep ? ch == 4'd5
+               : ch == nch - 1'b1 || (rhy_all && ch == 4'd8);
 
   assign busy = !q_empty || st != S_IDLE || !inited;
 
@@ -265,6 +270,8 @@ module opll2opl (
       inited <= 0;
       init_step <= 0;
       pre <= 0;
+      mute_sweep <= 0;
+      dis_r <= 0;
       q_fresh <= 0;
       q_avail <= 0;
       for (i = 0; i < 8; i = i + 1) user[i] <= 8'd0;
@@ -289,6 +296,16 @@ module opll2opl (
             q_rd <= q_rd + 1'b1;
             q_fresh <= 1;
             st <= S_DEC;
+          end else if (vrc7 && chan_dis != dis_r) begin
+            // viz mute сменился: перевыдать key всех каналов, чтобы
+            // заглушение/включение действовало сразу, а не со
+            // следующей записи драйвера в $2x
+            dis_r <= chan_dis;
+            mask <= M_KEY;
+            multi <= 1;
+            mute_sweep <= 1;
+            ch <= 0;
+            st <= S_CH;
           end
         end
 
@@ -307,6 +324,7 @@ module opll2opl (
         S_DEC: begin
           multi <= 0;
           rhy_all <= 0;
+          mute_sweep <= 0;
           pre <= 0;
           ch <= c_addr[3:0];
           st <= S_CH;
@@ -442,7 +460,7 @@ module opll2opl (
             end
             default: begin
               out_reg <= 8'hB0 + {4'b0, ch};
-              out_val <= {2'b00, key[ch] && !rhy_ch, blk[ch], fnum[ch][8:7]};
+              out_val <= {2'b00, key[ch] && !rhy_ch && !muted_ch, blk[ch], fnum[ch][8:7]};
             end
           endcase
         end

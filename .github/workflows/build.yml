@@ -38,6 +38,12 @@ jobs:
             -o "${{ runner.temp }}/apf_protocol_test"
           "${{ runner.temp }}/apf_protocol_test"
 
+      - name: Viz дорожки expansion-чипов (host)
+        run: |
+          rustc --edition=2021 --test sim/viz_test.rs \
+            -o "${{ runner.temp }}/viz_test"
+          "${{ runner.temp }}/viz_test"
+
       - name: Сохранение состояния Sleep (host)
         run: |
           rustc --edition=2021 --test core/lang/rust/examples/player/src/sleep.rs \
@@ -76,6 +82,7 @@ jobs:
           ./chipbox_tb --pause-selftest
           ./chipbox_tb --ff-selftest
           ./chipbox_tb --vrc6-selftest
+          ./chipbox_tb --viz-exp-selftest
           ./chipbox_tb --nsf-selftest
           ./chipbox_tb --gbs-selftest
           ./chipbox_tb --gbs-int-selftest
