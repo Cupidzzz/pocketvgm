@@ -382,7 +382,13 @@ module chipbox #(
   // Viz expansion (VRC6/FDS/5B/VRC7): маска, тень регистров и пиковые
   // уровни каналов. Порядок каналов везде один: 0 VRC6 p1, 1 VRC6 p2,
   // 2 VRC6 saw, 3 FDS, 4-6 5B A/B/C, 7-12 VRC7 ch0-5.
+`ifdef M4_HAS_HOME
   reg [12:0] viz_exp_en = 13'h1FFF;
+`else
+  // Expansion viz только в домашнем варианте (NSFViz): аркадный и
+  // SNES варианты на пределе ALM, там маска навсегда «все включены».
+  wire [12:0] viz_exp_en = 13'h1FFF;
+`endif
   reg [7:0] viz_exp_shadow[44];
   reg [3:0] viz_exp_peak[13];
   // Записи FDS от 6502 (NSF): $4023/$4040-$4097, пульс из CPU-декодера;
@@ -1043,7 +1049,9 @@ module chipbox #(
             if (data_write[0]) begin
               wr_ptr <= 0;
               viz_chan_en <= 5'b11111;
+`ifdef M4_HAS_HOME
               viz_exp_en <= 13'h1FFF;
+`endif
               dly_en <= 0;
               dly_flush_t <= ~dly_flush_t;
             end
@@ -1140,7 +1148,9 @@ module chipbox #(
             end
           end
           7'h56: viz_chan_en <= data_write[4:0];
+`ifdef M4_HAS_HOME
           7'h59: viz_exp_en <= data_write[12:0];
+`endif
           7'h58: begin
             dly_en <= data_write[0];
             if (data_write[1] || data_write[0] != dly_en)
@@ -2138,6 +2148,7 @@ module chipbox #(
           end
           else if (cpu_ab_l[15:3] == 13'b0101111111111) nsf_banks[cpu_ab_l[2:0]] <= cpu_do_l;
           // FDS: $4023 (io enable) и звуковые $4040-$4097
+`ifdef M4_HAS_HOME
           else if (fds_nsf_en && (cpu_ab_l == 16'h4023
                    || (cpu_ab_l >= 16'h4040 && cpu_ab_l <= 16'h4097))) begin
             fds_cpu_wr <= 1;
@@ -2145,6 +2156,7 @@ module chipbox #(
             fds_cpu_din <= cpu_do_l;
             snd_wr <= snd_wr + 1'b1;
           end
+`endif
 `ifdef M4_HAS_HOME
           // VRC7: $9010 — адрес регистра OPLL, $9030 — данные
           else if (vrc7_nsf_en && cpu_ab_l[15:12] == 4'h9 && cpu_ab_l[5:4] == 2'b01)
@@ -2663,6 +2675,7 @@ module chipbox #(
       .snd(fds_snd)
   );
 
+`ifdef M4_HAS_HOME
   // Viz expansion: тень регистров (карта байтов — у регистра 0x5C в
   // шапке). Один always на все источники: массив нельзя писать из
   // нескольких блоков. Источники по режимам не пересекаются.
@@ -2723,6 +2736,7 @@ module chipbox #(
         viz_exp_peak[vi] <= viz_exp_inst[vi];
     end
   end
+`endif
 
   // PWM Sega 32X: 12-битный ЦАП, вся музыка 32X идёт через него. Своего
   // DC-блокера нет намеренно — эталон тоже без него, а постоянную
