@@ -786,7 +786,7 @@ mod tests {
         let mut s = [0u8; 44];
         let mut peaks = [0u8; 13];
         s[6] = 20; // rate
-        s[7] = 290 & 0xFF;
+        s[7] = (290u16 & 0xFF) as u8;
         s[8] = 0x80 | (290 >> 8) as u8;
         peaks[2] = 10;
         let viz = exp_sample(0x01, s, peaks);
@@ -797,7 +797,7 @@ mod tests {
     fn fds_a440_and_halt() {
         let mut s = [0u8; 44];
         let mut peaks = [0u8; 13];
-        s[10] = 1031 & 0xFF;
+        s[10] = (1031u16 & 0xFF) as u8;
         s[11] = (1031 >> 8) as u8;
         peaks[3] = 12;
         let viz = exp_sample(0x04, s, peaks);
@@ -828,7 +828,7 @@ mod tests {
         let mut s = [0u8; 44];
         let peaks = [0u8; 13];
         // ch0: fnum 290, block 4, key on, volume att 0.
-        s[26] = 290 & 0xFF;
+        s[26] = (290u16 & 0xFF) as u8;
         s[32] = 0x10 | (4 << 1) | 1;
         s[38] = 0x10;
         let mut viz = Viz::new(0x02);
