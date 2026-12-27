@@ -422,6 +422,10 @@ module chipbox #(
   wire viz_peak_clr_all = stb && cyc && we && !wb_served && addr[6:0] == 7'h59;
   // Индекс байта тени для чтения 0x5C-0x79 (по 4 байта в слове)
   wire [6:0] viz_sh_idx = (addr[6:0] - 7'h5C) << 2;
+  // Чтение тени двухтактное (см. WB-блок): защёлкнутый индекс и флаг
+  // «индекс уже защёлкнут, ack ещё не отдан»
+  reg viz_sh_pend = 0;
+  reg [6:0] viz_sh_idx_r = 0;
 `ifdef M4_HAS_HOME
   // MMC5 (NSF): пульсы CPU-декодера; второй APU — у микшера ниже.
   // mmc5_wr — любая запись $5000-$5015 (тень/PCM), mmc5_cs_cpu —
@@ -682,6 +686,9 @@ module chipbox #(
     // мёртвой, притом что таймер по 0x18 шёл. Наш wb() в стенде снимал stb
     // сразу после ack и потому этого не видел — см. --vu-selftest.
     if (!(stb && cyc)) wb_served <= 0;
+    // Мастер бросил шину посреди двухтактного чтения тени — флаг
+    // ожидания ack не должен пережить транзакцию
+    if (!(stb && cyc)) viz_sh_pend <= 0;
     soft_reset_req <= 0;
     stub_wr <= 0;
     gb_stub_wr <= 0;
@@ -1241,13 +1248,27 @@ module chipbox #(
         wb_served <= 1;
 `ifdef M4_HAS_HOME
         // Тень expansion 0x5C-0x79: 119 байт по 4 в слове, младший
-        // байт — меньший индекс; в последнем слове валидны 3 байта
+        // байт — меньший индекс; в последнем слове валидны 3 байта.
+        // Чтение двухтактное: сначала защёлкиваем индекс и держим
+        // ack (мастер ждёт, как при стойле up_pending выше), на
+        // следующем такте отдаём слово — иначе вычитание индекса,
+        // мультиплексор 119:1 и выбор data_read стояли последовательно
+        // в одном такте 17.5 нс. Побочных действий у чтения тени нет,
+        // лишний такт никому не виден.
         if (addr[6:0] >= 7'h5C && addr[6:0] <= 7'h79) begin
-          data_read <= {(viz_sh_idx == 7'd116) ? 8'b0
-                            : viz_exp_shadow[viz_sh_idx + 7'd3],
-                        viz_exp_shadow[viz_sh_idx + 7'd2],
-                        viz_exp_shadow[viz_sh_idx + 7'd1],
-                        viz_exp_shadow[viz_sh_idx]};
+          if (!viz_sh_pend) begin
+            viz_sh_idx_r <= viz_sh_idx;
+            viz_sh_pend <= 1;
+            ack <= 0;
+            wb_served <= 0;
+          end else begin
+            viz_sh_pend <= 0;
+            data_read <= {(viz_sh_idx_r == 7'd116) ? 8'b0
+                              : viz_exp_shadow[viz_sh_idx_r + 7'd3],
+                          viz_exp_shadow[viz_sh_idx_r + 7'd2],
+                          viz_exp_shadow[viz_sh_idx_r + 7'd1],
+                          viz_exp_shadow[viz_sh_idx_r]};
+          end
         end else
 `endif
         case (addr[6:0])

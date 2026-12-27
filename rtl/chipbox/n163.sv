@@ -12,6 +12,23 @@
 //   out    = (ниббл ram[idx>>1] - 8) * (ram[base+7]&0xF)
 // Фаза пишется обратно в ОЗУ, как в настоящем чипе.
 //
+// Обновление канала — конвейер на пять тактов clk (бюджет огромный:
+// обновление раз в 15 cen, а cen — примерно раз в 32 clk). Одним
+// тактом путь «ОЗУ -> фаза+wrap -> волна -> умножение -> held» в
+// 17.5 нс не влезал (26 нс, slack -9.1 нс), поэтому стадии разрезаны
+// регистрами, каждая стадия — один такт:
+//   A (тик обновления): регистры канала из ОЗУ в регистры конвейера;
+//   B: phase += freq, первый wrap;
+//   C: второй wrap, фаза обратно в ОЗУ, индекс сэмпла;
+//   D: байт волны из ОЗУ -> ниббл;
+//   E: (ниббл-8)*vol -> held и трекеры размаха.
+// held обновляется на 4 такта clk позже тика, чем при однотактном
+// обновлении, — на фоне 15 CPU-циклов между обновлениями канала это
+// не слышно и не видно. Запись CPU в регистры канала посреди
+// конвейера даст одно устаревшее обновление, а запись в байты фазы
+// до стадии C будет затёрта writeback'ом (в самом такте C запись CPU
+// выигрывает, как раньше); в настоящем чипе гонка та же.
+//
 // Интерфейс с CPU (декодирует chipbox): addr_wr — запись в адресный
 // порт $F800 ({автоинкремент, адрес[6:0]}), data_wr/data_rd — запись
 // и чтение порта данных $4800 с автоинкрементом адреса, если включён.
@@ -68,7 +85,32 @@ module n163 (
   wire [2:0] eff_slot = cur_slot >= slot_lo ? cur_slot : 3'd7;
   wire upd_tick = cen && div == 4'd14;
 
-  // Комбинаторика обновления одного канала
+  // Конвейер обновления (стадии A-E в шапке файла). Слот защёлкивается
+  // на стадии A: numch посреди конвейера может измениться, обновление
+  // всё равно доводится до конца для исходного слота — сумма и уровни
+  // гейтятся живым slot_lo, так что неактивный слот не слышен.
+  localparam [2:0] UPD_IDLE = 3'd0;
+  localparam [2:0] UPD_B = 3'd1;
+  localparam [2:0] UPD_C = 3'd2;
+  localparam [2:0] UPD_D = 3'd3;
+  localparam [2:0] UPD_E = 3'd4;
+  reg [2:0] upd_state = UPD_IDLE;
+  reg [2:0] upd_slot = 0;
+  reg [17:0] upd_freq = 0;
+  reg [23:0] upd_phase = 0;
+  reg [8:0] upd_length = 0;
+  reg [7:0] upd_wave_addr = 0;
+  reg [3:0] upd_vol = 0;
+  reg [24:0] upd_phase_w1 = 0;
+  reg [7:0] upd_sample_idx = 0;
+  reg [3:0] upd_nibble = 0;
+  // lvl_clr посреди конвейера: размах уже сброшен от старого held,
+  // поэтому результат этого обновления в трекер не добавляем — как
+  // раньше, когда очистка и обновление совпадали в одном такте.
+  reg upd_lvl_hold = 0;
+
+  // Стадия A: байты регистров канала eff_slot. Мультиплексоры ОЗУ на
+  // этом и заканчиваются: дальше по конвейеру только регистры.
   wire [6:0] base = {1'b1, eff_slot, 3'b000};  // 0x40 + 8*slot
   wire [7:0] r_freq_lo = ram[base];
   wire [7:0] r_phase_lo = ram[base + 7'd1];
@@ -82,22 +124,28 @@ module n163 (
   wire [17:0] freq = {r_len_freq[1:0], r_freq_mid, r_freq_lo};
   wire [8:0] length = 9'd256 - {1'b0, r_len_freq[7:2], 2'b00};
   wire [23:0] phase = {r_phase_hi, r_phase_mid, r_phase_lo};
-  // Предел wrap: length<<16, до 1<<24 при length=256
-  wire [24:0] limit = {length, 16'b0};
-  wire [24:0] phase_sum = {1'b0, phase} + {7'b0, freq};
+
+  // Стадии B/C: предел wrap — length<<16, до 1<<24 при length=256.
   // Фаза до обновления меньше предела, freq < 2^18 <= limit, значит
   // одного вычитания хватает. Второе — страховка на случай, если CPU
   // записал фазу/длину вразнобой: остаток догонит wrap за следующие
   // обновления, а не зависнет и не уйдёт в делитель.
-  wire [24:0] phase_w1 = phase_sum >= limit ? phase_sum - limit : phase_sum;
-  wire [24:0] phase_w = phase_w1 >= limit ? phase_w1 - limit : phase_w1;
+  wire [24:0] upd_limit = {upd_length, 16'b0};
+  wire [24:0] upd_phase_sum = {1'b0, upd_phase} + {7'b0, upd_freq};
+  wire [24:0] upd_phase_b = upd_phase_sum >= upd_limit
+      ? upd_phase_sum - upd_limit : upd_phase_sum;
+  wire [24:0] upd_phase_w = upd_phase_w1 >= upd_limit
+      ? upd_phase_w1 - upd_limit : upd_phase_w1;
+  wire [7:0] upd_idx_next = upd_wave_addr + upd_phase_w[23:16];
 
-  wire [7:0] sample_idx = r_wave_addr + phase_w[23:16];
-  wire [7:0] wave_byte = ram[{1'b0, sample_idx[7:1]}];
-  wire [3:0] nibble = sample_idx[0] ? wave_byte[7:4] : wave_byte[3:0];
-  // (nibble-8)*vol: -120..105
-  wire signed [8:0] out_new = ($signed({1'b0, nibble}) - 9'sd8)
-      * $signed({5'b0, r_vol[3:0]});
+  // Стадия D: байт волны по защёлкнутому индексу сэмпла
+  wire [7:0] upd_wave_byte = ram[{1'b0, upd_sample_idx[7:1]}];
+  wire [3:0] upd_nibble_next = upd_sample_idx[0]
+      ? upd_wave_byte[7:4] : upd_wave_byte[3:0];
+
+  // Стадия E: (nibble-8)*vol: -120..105
+  wire signed [8:0] upd_out = ($signed({1'b0, upd_nibble}) - 9'sd8)
+      * $signed({5'b0, upd_vol});
 
   integer i;
   always @(posedge clk) begin
@@ -106,6 +154,8 @@ module n163 (
       autoinc <= 0;
       div <= 0;
       cur_slot <= 3'd7;
+      upd_state <= UPD_IDLE;
+      upd_lvl_hold <= 0;
       for (i = 0; i < 128; i = i + 1) ram[i] <= 8'd0;
       for (i = 0; i < 8; i = i + 1) begin
         held[i] <= 9'sd0;
@@ -133,28 +183,65 @@ module n163 (
         end
       end
 
-      // Обновление канала каждые 15 CPU-циклов
+      // Делитель обновления и стадия A конвейера. Если конвейер ещё
+      // занят (cen абсурдно быстрый — в норме между тиками ~480 clk
+      // при пяти стадиях), обновление пропускаем, делитель и круг
+      // слотов идут дальше как обычно.
       if (cen) begin
         if (div == 4'd14) begin
           div <= 0;
           cur_slot <= eff_slot == slot_lo ? 3'd7 : eff_slot - 3'd1;
-          held[eff_slot] <= out_new;
-          // Фаза обратно в ОЗУ. Запись CPU в тот же такт по тому же
-          // адресу выигрывает: она стоит ниже по тексту блока, но
-          // здесь блок один — порядок присваиваний решает, поэтому
-          // запись порта продублирована после writeback.
-          ram[base + 7'd1] <= phase_w[7:0];
-          ram[base + 7'd3] <= phase_w[15:8];
-          ram[base + 7'd5] <= phase_w[23:16];
-          if (data_wr && !addr_wr) ram[addr_r] <= data_din;
-          if (!lvl_clr) begin
-            if (out_new < lvl_min[eff_slot]) lvl_min[eff_slot] <= out_new;
-            if (out_new > lvl_max[eff_slot]) lvl_max[eff_slot] <= out_new;
-          end
         end else begin
           div <= div + 4'd1;
         end
       end
+      if (upd_tick && upd_state == UPD_IDLE) begin
+        upd_state <= UPD_B;
+        upd_slot <= eff_slot;
+        upd_freq <= freq;
+        upd_phase <= phase;
+        upd_length <= length;
+        upd_wave_addr <= r_wave_addr;
+        upd_vol <= r_vol[3:0];
+        upd_lvl_hold <= lvl_clr;
+      end
+
+      // Стадии B-E: по одному такту clk, cen тут уже не нужен
+      case (upd_state)
+        UPD_B: begin
+          upd_phase_w1 <= upd_phase_b;
+          upd_state <= UPD_C;
+          if (lvl_clr) upd_lvl_hold <= 1;
+        end
+        UPD_C: begin
+          upd_sample_idx <= upd_idx_next;
+          upd_state <= UPD_D;
+          if (lvl_clr) upd_lvl_hold <= 1;
+          // Фаза обратно в ОЗУ. Запись CPU в тот же такт по тому же
+          // адресу выигрывает: она стоит выше по тексту блока, но
+          // блок один — порядок присваиваний решает, поэтому запись
+          // порта продублирована после writeback.
+          ram[{1'b1, upd_slot, 3'b001}] <= upd_phase_w[7:0];
+          ram[{1'b1, upd_slot, 3'b011}] <= upd_phase_w[15:8];
+          ram[{1'b1, upd_slot, 3'b101}] <= upd_phase_w[23:16];
+          if (data_wr && !addr_wr) ram[addr_r] <= data_din;
+        end
+        UPD_D: begin
+          upd_nibble <= upd_nibble_next;
+          upd_state <= UPD_E;
+          if (lvl_clr) upd_lvl_hold <= 1;
+        end
+        UPD_E: begin
+          upd_state <= UPD_IDLE;
+          upd_lvl_hold <= 0;
+          held[upd_slot] <= upd_out;
+          if (!lvl_clr && !upd_lvl_hold) begin
+            if (upd_out < lvl_min[upd_slot]) lvl_min[upd_slot] <= upd_out;
+            if (upd_out > lvl_max[upd_slot]) lvl_max[upd_slot] <= upd_out;
+          end
+        end
+        default: ;
+      endcase
     end
   end
 
@@ -181,7 +268,15 @@ module n163 (
     endcase
   end
   wire signed [18:0] scaled = sum * $signed({1'b0, scale});
-  assign snd = scaled[15:0];
+
+  // Выход зарегистрирован: иначе сумма каналов и умножение на scale
+  // стояли последовательно с DC-блокером в chipbox в одном такте.
+  // Один такт clk задержки на слух не существует.
+  reg signed [15:0] snd_r = 0;
+  always @(posedge clk) begin
+    snd_r <= rst ? 16'sd0 : scaled[15:0];
+  end
+  assign snd = snd_r;
 
   // Уровни: размах >>3, потолок 15; неактивные слоты — ноль
   genvar g;
