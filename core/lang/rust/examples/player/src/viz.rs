@@ -318,10 +318,12 @@ impl Viz {
 
     /// Expansion mask for chipbox 0x59 (kind-5 = channel bit).
     pub fn exp_mask(&self) -> u32 {
-        let mut m = 0u32;
+        // Absent chips stay enabled so viz mutes never leak into
+        // VGM playback of AY/FDS/VRC6/VRC7 after an NSF.
+        let mut m = 0x1FFFu32;
         for lane in 5..self.lane_count {
-            if self.mask >> lane & 1 != 0 {
-                m |= 1 << (self.lanes[lane] - 5);
+            if self.mask >> lane & 1 == 0 {
+                m &= !(1 << (self.lanes[lane] - 5));
             }
         }
         m

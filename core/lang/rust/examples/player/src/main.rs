@@ -199,6 +199,8 @@ fn mute_all_chips() {
     chipbox_write(0x39, 0); // uPD7759
     chipbox_write(0x3B, 0); // WonderSwan
     chipbox_write(0x44, 0); // SNES SPC
+    chipbox_write(0x56, 0x1F); // viz: маски каналов APU сброшены
+    chipbox_write(0x59, 0x1FFF); // viz: маски expansion сброшены
 }
 
 /// Опрос кнопок по фронту с накоплением: scan() можно звать из любых
