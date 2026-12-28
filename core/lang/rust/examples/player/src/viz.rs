@@ -318,7 +318,7 @@ fn lane_y(lane: usize, h: usize) -> usize {
 /// names the theme switch (START) so it is discoverable; the
 /// d-pad subsong hint moved out to make room (up/down still
 /// change subsong).
-fn chrome(title: &str, mode: &str) {
+fn chrome(title: &str, mode: &str, footer: &str) {
     ui::rect(0, 0, ui::W, 16, FS_PANEL);
     ui::rect(0, 16, ui::W, 1, FS_GRID_OCT);
     ui::rect(4, 4, 8, 8, FS_PLAYHEAD);
@@ -326,7 +326,50 @@ fn chrome(title: &str, mode: &str) {
     ui::text(16 + mode.len() * 8 + 8, 4, title, FS_TEXT_DIM, 1);
     ui::rect(0, ui::H - 16, ui::W, 16, FS_PANEL);
     ui::rect(0, ui::H - 17, ui::W, 1, FS_GRID_OCT);
-    ui::text(4, ui::H - 12, "X view L lane Y mute START theme", FS_TEXT_DIM, 1);
+    ui::text(4, ui::H - 12, footer, FS_TEXT_DIM, 1);
+}
+
+/// Brief sync-offset banner after a d-pad trim in rhythm view:
+/// "SYNC +33MS" (positive = audio delayed more, for notes that
+/// arrived late). Steps are 800 samples = 16.7 ms.
+fn sync_banner(steps: i32) {
+    let ms = steps * 50 / 3;
+    let mut buf = [0u8; 16];
+    let mut n = 0usize;
+    for &b in b"SYNC " {
+        buf[n] = b;
+        n += 1;
+    }
+    buf[n] = if ms < 0 { b'-' } else { b'+' };
+    n += 1;
+    let mut v = ms.unsigned_abs();
+    let mut digits = [0u8; 4];
+    let mut d = 0usize;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        buf[n] = digits[d];
+        n += 1;
+    }
+    for &b in b"MS" {
+        buf[n] = b;
+        n += 1;
+    }
+    let label = core::str::from_utf8(&buf[..n]).unwrap_or("SYNC");
+    let w = label.len() * 8 + 16;
+    let x = (ui::W - w) / 2;
+    let y = ui::H / 2 - 10;
+    ui::rect(x, y, w, 20, FS_PANEL);
+    ui::rect(x, y, w, 1, FS_PLAYHEAD);
+    ui::rect(x, y + 19, w, 1, FS_PLAYHEAD);
+    ui::text(x + 8, y + 6, label, FS_TEXT, 1);
 }
 
 /// Brief theme-name banner after a START switch, centred over
@@ -1086,11 +1129,50 @@ fn note_block(
     }
 }
 
-/// Rhythm mode: audio is delayed 72000 samples (1.5 s @ 48 kHz) in
-/// chipbox (Wishbone 0x58), notes fly right-to-left and cross the
-/// judgment line when heard. Travel = 45 columns at 30 Hz = 1.5 s.
-/// Keep in sync with DLY_SAMPLES in chipbox.sv.
+/// Rhythm mode timing chain (Camila reported notes arriving late
+/// on device, 2026-12-28, with the old exact 45 cols = 72000
+/// samples pairing):
+/// - columns are sampled at 30 Hz (tick_count 44100 / 1470 in
+///   song_loop), so one column is 1600 audio samples @ 48 kHz;
+/// - a note onset lands anywhere inside the sampling interval
+///   and is only captured (peak-since-read) at its end, so the
+///   column is stamped on average half a column (800 samples,
+///   ~17 ms) after the sound it represents;
+/// - draw + present() then waits for the next video frame
+///   boundary (mean half a 60 Hz frame, 400 samples, ~8 ms)
+///   and the buffer still has to scan out / scale to the panel
+///   (allow one frame, 800 samples, ~17 ms).
+/// The old delay ignored that ~2000-sample (42 ms) visual
+/// pipeline, so blocks, judgment flash and character action all
+/// reached the line after the sound. The audio delay is now
+/// derived from travel + pipeline allowance, and d-pad left/
+/// right in rhythm view trim it in 800-sample (~17 ms) steps
+/// for the residual the constants cannot know (panel latency,
+/// perception). Keep in sync with DLY_BASE_SAMPLES /
+/// DLY_STEP_SAMPLES in chipbox.sv (Wishbone 0x58: bit0 enable,
+/// bit1 flush, bits[7:2] signed sync offset in steps).
 pub const RHYTHM_TRAVEL_COLS: usize = 45;
+/// Audio samples per viz column: 48000 Hz / 30 Hz.
+pub const RHYTHM_COL_SAMPLES: usize = 1600;
+/// Visual pipeline allowance in audio samples (see above).
+pub const RHYTHM_PIPELINE_SAMPLES: usize = 2000;
+/// Base audio delay: travel + pipeline = 74000 samples
+/// (~1.54 s). Mute audibility lags by the same amount.
+pub const RHYTHM_DELAY_SAMPLES: usize =
+    RHYTHM_TRAVEL_COLS * RHYTHM_COL_SAMPLES + RHYTHM_PIPELINE_SAMPLES;
+/// Sync trim step: 800 samples = ~17 ms (half a column).
+pub const RHYTHM_SYNC_STEP_SAMPLES: i32 = 800;
+/// Sync trim range: +-18 steps = +-300 ms.
+pub const RHYTHM_SYNC_MAX_STEPS: i32 = 18;
+
+/// Session-global sync trim, like CURRENT_THEME: survives view,
+/// subsong and track changes, resets on power-off (no settings
+/// store). Stored biased by +MAX so it fits an atomic usize.
+static SYNC_STEPS: AtomicUsize = AtomicUsize::new(RHYTHM_SYNC_MAX_STEPS as usize);
+
+fn current_sync_steps() -> i32 {
+    SYNC_STEPS.load(Relaxed) as i32 - RHYTHM_SYNC_MAX_STEPS
+}
 
 /// Note segmentation: beat pulses vs re-articulated holds.
 ///
@@ -1163,6 +1245,11 @@ pub struct Viz {
     pub theme: Theme,
     /// Frames left to show the theme-name banner after a switch.
     theme_flash: u8,
+    /// Rhythm sync trim in steps (see RHYTHM_SYNC_*); positive
+    /// delays audio more (notes were late), negative less.
+    pub sync_steps: i32,
+    /// Frames left to show the sync-offset banner after a trim.
+    sync_flash: u8,
 }
 
 /// Lane kinds in display order for an expansion byte and an N163
@@ -1238,7 +1325,41 @@ impl Viz {
             actor_flash: 0,
             theme: current_theme(),
             theme_flash: 0,
+            sync_steps: current_sync_steps(),
+            sync_flash: 0,
         }
+    }
+
+    /// Trim rhythm sync by `delta` steps (d-pad right = +1 when
+    /// notes arrive late, left = -1 when early), clamped to
+    /// +-RHYTHM_SYNC_MAX_STEPS, remembered for the session, and
+    /// show the offset banner. Returns true if it changed; the
+    /// caller writes delay_word() to chipbox 0x58 (no flush:
+    /// the ring read index just shifts, at most a click).
+    pub fn adjust_sync(&mut self, delta: i32) -> bool {
+        let next = (self.sync_steps + delta)
+            .clamp(-RHYTHM_SYNC_MAX_STEPS, RHYTHM_SYNC_MAX_STEPS);
+        if next == self.sync_steps {
+            return false;
+        }
+        self.sync_steps = next;
+        SYNC_STEPS.store((next + RHYTHM_SYNC_MAX_STEPS) as usize, Relaxed);
+        self.sync_flash = 75; // ~2.5 s at the 30 Hz viz tick
+        true
+    }
+
+    /// Chipbox 0x58 word for the rhythm audio delay: bit0
+    /// enable, bit1 flush, bits[7:2] signed sync offset steps.
+    pub fn delay_word(&self, enable: bool, flush: bool) -> u32 {
+        (enable as u32)
+            | (flush as u32) << 1
+            | ((self.sync_steps as u32) & 0x3F) << 2
+    }
+
+    /// Total audio delay in samples at the current trim.
+    pub fn delay_samples(&self) -> i32 {
+        RHYTHM_DELAY_SAMPLES as i32
+            + self.sync_steps * RHYTHM_SYNC_STEP_SAMPLES
     }
 
     /// Cycle to the next theme (START in a viz view), remember
@@ -1383,9 +1504,10 @@ impl Viz {
         self.head = (self.head + 1) % COLS;
         self.tick = self.tick.wrapping_add(1);
         self.theme_flash = self.theme_flash.saturating_sub(1);
+        self.sync_flash = self.sync_flash.saturating_sub(1);
         // Character acts on a true note onset at the playhead
         // (newest column, breakdown view). Rhythm view fires at
-        // the judgment line instead (draw_rhythm), 1.5 s later,
+        // the judgment line instead (draw_rhythm), one travel later,
         // so it must not trigger here at spawn. Muted lanes make
         // no sound and do not fire. Beat pulses split by
         // effective() each produce a head, so he fires per beat;
@@ -1690,7 +1812,7 @@ impl Viz {
 
     pub fn draw_rhythm(&mut self, title: &str) {
         ui::viz_begin_bg(FS_BG);
-        chrome(title, self.theme.name());
+        chrome(title, self.theme.name(), "X view L lane Y mute <> sync");
         let h = lane_h(self.lane_count);
         let judge_x = 64usize;
         let px = 4usize; // px per column; spawn at judge + 45*4 = 244
@@ -1770,12 +1892,15 @@ impl Viz {
         if self.theme_flash > 0 {
             theme_banner(self.theme);
         }
+        if self.sync_flash > 0 {
+            sync_banner(self.sync_steps);
+        }
         ui::viz_present();
     }
 
     pub fn draw(&self, title: &str) {
         ui::viz_begin_bg(FS_BG);
-        chrome(title, self.theme.name());
+        chrome(title, self.theme.name(), "X view L lane Y mute START theme");
         let h = lane_h(self.lane_count);
         let plot_w = COLS * 2; // 2 px per column, ends at 252
         let col_w = 2usize;
@@ -2479,5 +2604,90 @@ mod tests {
             sample_sq1(&mut viz, 12);
             assert_eq!(viz.actor_flash, 0, "{theme:?} rhythm spawn");
         }
+    }
+
+    #[test]
+    fn rhythm_delay_covers_travel_plus_pipeline() {
+        // Structural sync: delay = travel columns x samples per
+        // column + visual pipeline allowance. The old pairing
+        // (45 cols = 72000 samples exactly) left the sampling
+        // phase + present/scanout latency unaccounted and notes
+        // arrived late on device; layout changes must keep the
+        // allowance, not re-derive delay from travel alone.
+        assert_eq!(RHYTHM_COL_SAMPLES, 48000 / 30);
+        assert_eq!(
+            RHYTHM_DELAY_SAMPLES,
+            RHYTHM_TRAVEL_COLS * RHYTHM_COL_SAMPLES
+                + RHYTHM_PIPELINE_SAMPLES
+        );
+        assert!(RHYTHM_PIPELINE_SAMPLES >= RHYTHM_COL_SAMPLES);
+        assert!(RHYTHM_PIPELINE_SAMPLES <= 2 * RHYTHM_COL_SAMPLES);
+        // Delay + max trim still fits the 131072-sample PSRAM
+        // ring with room to spare.
+        let max_delay = RHYTHM_DELAY_SAMPLES as i32
+            + RHYTHM_SYNC_MAX_STEPS * RHYTHM_SYNC_STEP_SAMPLES;
+        assert!(max_delay < 131072);
+        assert!(
+            RHYTHM_DELAY_SAMPLES as i32
+                - RHYTHM_SYNC_MAX_STEPS * RHYTHM_SYNC_STEP_SAMPLES
+                > 0
+        );
+    }
+
+    #[test]
+    fn rhythm_sync_trim_bounds_encoding_and_session() {
+        let mut viz = Viz::new(0);
+        viz.sync_steps = 0;
+        // Right = notes late = more audio delay; banner armed.
+        assert!(viz.adjust_sync(1));
+        assert_eq!(viz.sync_steps, 1);
+        assert!(viz.sync_flash > 0);
+        assert_eq!(
+            viz.delay_samples(),
+            RHYTHM_DELAY_SAMPLES as i32 + RHYTHM_SYNC_STEP_SAMPLES
+        );
+        // Session persistence: a fresh Viz keeps the trim.
+        assert_eq!(Viz::new(0).sync_steps, 1);
+        // Clamp at +-18 steps (+-300 ms); no change at the rail.
+        for _ in 0..30 {
+            viz.adjust_sync(1);
+        }
+        assert_eq!(viz.sync_steps, RHYTHM_SYNC_MAX_STEPS);
+        assert!(!viz.adjust_sync(1));
+        for _ in 0..40 {
+            viz.adjust_sync(-1);
+        }
+        assert_eq!(viz.sync_steps, -RHYTHM_SYNC_MAX_STEPS);
+        assert!(!viz.adjust_sync(-1));
+        // 0x58 encoding: bit0 enable, bit1 flush, bits[7:2]
+        // signed steps. -18 = 0b101110 in 6 bits.
+        assert_eq!(viz.delay_word(true, true), 0b101110 << 2 | 0b11);
+        viz.sync_steps = 2;
+        assert_eq!(viz.delay_word(true, false), 2 << 2 | 1);
+        assert_eq!(viz.delay_word(false, true), 2 << 2 | 0b10);
+        // Restore the default for other tests.
+        viz.sync_steps = -2;
+        assert!(viz.adjust_sync(2));
+        assert_eq!(Viz::new(0).sync_steps, 0);
+    }
+
+    #[test]
+    fn rhythm_head_reaches_judgment_at_travel_age() {
+        // A head sampled at spawn is the judgment column exactly
+        // RHYTHM_TRAVEL_COLS ticks later (flash/actor source),
+        // not before: effective() segmentation needs no future
+        // columns beyond the judgment age.
+        let mut viz = Viz::new(0);
+        viz.rhythm = true;
+        sample_sq1(&mut viz, 12); // onset at spawn (age 0)
+        for _ in 0..RHYTHM_TRAVEL_COLS - 1 {
+            sample_sq1(&mut viz, 0);
+        }
+        // One tick early: head is one column short of the line.
+        assert!(viz.effective(0, RHYTHM_TRAVEL_COLS - 1).2);
+        assert!(!viz.effective(0, RHYTHM_TRAVEL_COLS).2);
+        sample_sq1(&mut viz, 0);
+        let (_, vol, head) = viz.effective(0, RHYTHM_TRAVEL_COLS);
+        assert!(vol > 0 && head);
     }
 }

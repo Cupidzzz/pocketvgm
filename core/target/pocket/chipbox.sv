@@ -64,9 +64,12 @@
 //   0x57 R  — viz: реальные уровни каналов APU {DMC,NOI,TRI,SQ2,SQ1} по
 //            4 бита; 0 = канал молчит (счётчики длины/огибающей/линейный
 //            истекли), независимо от содержимого регистров тени
-//   0x58 RW — viz rhythm: [0] задержка аудио 72000 сэмплов (1.5 с @48к)
-//            через кольцо в PSRAM (байт 0x200000, свободно в NSF-режиме),
-//            [1] сброс кольца (flush). Чтение: {fill[17:0], primed, en}.
+//   0x58 RW — viz rhythm: [0] задержка аудио (база 74000 сэмплов
+//            @48к = полёт нот 45 колонок по 1600 + 2000 на визуальный
+//            конвейер; см. viz.rs) через кольцо в PSRAM (байт 0x200000,
+//            свободно в NSF-режиме), [1] сброс кольца (flush),
+//            [7:2] знаковый трим синхронизации в шагах по 800 сэмплов
+//            (~17 мс, прошивка клампит +-18 = +-300 мс).
 //            Пока кольцо не заполнилось на глубину задержки — тишина.
 //   0x34 RW — expansion NSF: [0] набор патчей OPLL (1 = VRC7),
 //            [1] декод VRC7 $9010/$9030, [2] декод FDS $4023/$4040+,
@@ -454,12 +457,18 @@ module chipbox #(
   reg [7:0] fds_cpu_addr = 0;
   reg [7:0] fds_cpu_din = 0;
   reg fds_nsf_en = 0;
-  // Rhythm-режим viz: задержка выходного аудио на DLY_SAMPLES сэмплов,
-  // чтобы ноты на экране долетали до линии суждения ровно когда их слышно.
+  // Rhythm-режим viz: задержка выходного аудио, чтобы ноты на экране
+  // долетали до линии суждения ровно когда их слышно. База = полёт
+  // 45 колонок * 1600 сэмплов (30 Гц при 48 кГц) + 2000 сэмплов на
+  // визуальный конвейер (фаза сэмплирования колонок + ожидание кадра
+  // в present() + скан-аут); без добавки ноты приходили поздно.
+  // Трим +-18 шагов по 800 сэмплов крутится стрелками в rhythm-виде.
   // Кольцо стерео-сэмплов в PSRAM: 131072 сэмпла по 2 слова с байта
   // 0x200000 (в NSF-режиме регион свободен; OKIM живёт там только в
-  // аркадном варианте, где задержку никто не включает).
-  localparam [16:0] DLY_SAMPLES = 17'd72000;  // 1.5 с при 48 кГц
+  // аркадном варианте, где задержку никто не включает). База+трим
+  // максимум 88400 < 131072, кольцо не переполняется.
+  localparam [16:0] DLY_BASE_SAMPLES = 17'd74000;
+  localparam signed [17:0] DLY_STEP_SAMPLES = 18'sd800;
   localparam [21:0] DLY_BASE_WORD = 22'h10_0000;  // байт 0x200000
   reg dly_en = 0;
   reg dly_flush_t = 0;
@@ -469,6 +478,10 @@ module chipbox #(
   reg signed [15:0] dly_out_l = 0;
   reg signed [15:0] dly_out_r = 0;
   reg dly_primed = 0;
+  reg signed [5:0] dly_offset = 0;  // трим из 0x58[7:2], шаги по 800
+  wire signed [17:0] dly_len_s =
+      $signed({1'b0, DLY_BASE_SAMPLES}) + dly_offset * DLY_STEP_SAMPLES;
+  wire [16:0] dly_len = dly_len_s[16:0];
   // VRC6 (контрол бит 7): экспаншен-чипы NSF, записи $9xxx-$Bxxx от 6502
   reg vrc6_en = 0;
   reg vrc6_wr = 0;
@@ -945,8 +958,13 @@ module chipbox #(
           dly_cur_r <= dly_in_r;
           dly_wr_idx <= dly_wr_idx + 17'd1;
           dly_op <= 3'd1;
-          if (dly_fill < {1'b0, DLY_SAMPLES}) dly_fill <= dly_fill + 18'd1;
-          else dly_primed <= 1;
+          if (dly_fill < {1'b0, dly_len}) begin
+            dly_fill <= dly_fill + 18'd1;
+            // Трим вверх сразу после prime: чтение ушло бы за
+            // точку flush в старый звук — молчим, пока кольцо
+            // не дойдёт до новой глубины.
+            dly_primed <= 0;
+          end else dly_primed <= 1;
         end
       end
     end
@@ -1056,11 +1074,11 @@ module chipbox #(
         dly_op <= dly_primed ? 3'd3 : 3'd0;
       end else if (dly_op == 3'd3) begin
         mem_rd <= 1;
-        mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur - DLY_SAMPLES, 1'b0};
+        mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur - dly_len, 1'b0};
         dly_wait <= 1;
       end else if (dly_op == 3'd4) begin
         mem_rd <= 1;
-        mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur - DLY_SAMPLES, 1'b1};
+        mem_addr <= DLY_BASE_WORD + {4'b0, dly_cur - dly_len, 1'b1};
         dly_wait <= 1;
 `endif
       end
@@ -1119,6 +1137,7 @@ module chipbox #(
               viz_exp_en <= 24'hFF_FFFF;
 `endif
               dly_en <= 0;
+              dly_offset <= 0;
               dly_flush_t <= ~dly_flush_t;
             end
           end
@@ -1222,6 +1241,7 @@ module chipbox #(
 `endif
           7'h58: begin
             dly_en <= data_write[0];
+            dly_offset <= data_write[7:2];
             if (data_write[1] || data_write[0] != dly_en)
               dly_flush_t <= ~dly_flush_t;
           end

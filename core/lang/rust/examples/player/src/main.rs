@@ -1358,7 +1358,7 @@ fn song_loop(
     let mut shown_s = u32::MAX;
     let mut vu_last = 0u32;
     let mut viz_last = 0u32;
-    chipbox_write(0x58, 0); // rhythm audio delay off unless enabled below
+    chipbox_write(0x58, viz.delay_word(false, false)); // delay off unless enabled below
     loop {
         vu_tick(&mut vu_last);
         let edge = b.take();
@@ -1368,20 +1368,21 @@ fn song_loop(
             viz.cycle_theme();
         } else if viz_enabled && edge & BTN_X != 0 {
             // Cycle: normal -> breakdown -> rhythm -> normal.
-            // Rhythm delays audio 1.5 s (chipbox 0x58) so notes reach
+            // Rhythm delays audio by travel + visual pipeline
+            // allowance (chipbox 0x58, see viz.rs) so notes reach
             // the judgment line when heard; entering/leaving flushes
             // the delay ring (brief silence while it primes).
             if !viz.on {
                 viz.on = true;
                 viz.rhythm = false;
-                chipbox_write(0x58, 0);
+                chipbox_write(0x58, viz.delay_word(false, false));
             } else if !viz.rhythm {
                 viz.rhythm = true;
-                chipbox_write(0x58, 0b11); // enable + flush
+                chipbox_write(0x58, viz.delay_word(true, true)); // enable + flush
             } else {
                 viz.on = false;
                 viz.rhythm = false;
-                chipbox_write(0x58, 0b10); // disable + flush
+                chipbox_write(0x58, viz.delay_word(false, true)); // disable + flush
                 draw(song);
                 shown_s = u32::MAX;
             }
@@ -1401,7 +1402,7 @@ fn song_loop(
             chipbox_write(0x56, viz.apu_mask());
             chipbox_write(0x59, viz.exp_mask());
             viz.clear_history();
-            if viz.rhythm { chipbox_write(0x58, 0b11); }
+            if viz.rhythm { chipbox_write(0x58, viz.delay_word(true, true)); }
             viz_last = u32::MAX;
             if !viz.on { draw(song); }
         } else if edge & BTN_UP != 0 {
@@ -1410,17 +1411,26 @@ fn song_loop(
             chipbox_write(0x56, viz.apu_mask());
             chipbox_write(0x59, viz.exp_mask());
             viz.clear_history();
-            if viz.rhythm { chipbox_write(0x58, 0b11); }
+            if viz.rhythm { chipbox_write(0x58, viz.delay_word(true, true)); }
             viz_last = u32::MAX;
             if !viz.on { draw(song); }
+        } else if viz_enabled && viz.rhythm && edge & (BTN_LEFT | BTN_RIGHT) != 0 {
+            // Rhythm sync trim: right = notes late (delay audio
+            // more), left = notes early. No flush; the ring read
+            // index shifts by one ~17 ms step. File prev/next
+            // still works outside rhythm view / via SELECT.
+            let delta = if edge & BTN_RIGHT != 0 { 1 } else { -1 };
+            if viz.adjust_sync(delta) {
+                chipbox_write(0x58, viz.delay_word(true, false));
+            }
         } else if edge & BTN_RIGHT != 0 {
             return Ctl::Next;
         } else if edge & BTN_LEFT != 0 {
             return Ctl::Prev;
         } else if edge & (BTN_A | BTN_B) != 0 {
-            if viz.rhythm { chipbox_write(0x58, 0b11); }
+            if viz.rhythm { chipbox_write(0x58, viz.delay_word(true, true)); }
             let held = hold(&mut b, mode, edge & BTN_B != 0, pl);
-            if viz.rhythm { chipbox_write(0x58, 0b11); viz.clear_history(); }
+            if viz.rhythm { chipbox_write(0x58, viz.delay_word(true, true)); viz.clear_history(); }
             match held {
                 Some(Ctl::Restart) => {
                     start_song(song); // текущая подпесня заново
@@ -1475,7 +1485,7 @@ fn song_loop(
             chipbox_write(0x56, viz.apu_mask());
             chipbox_write(0x59, viz.exp_mask());
             viz.clear_history();
-            if viz.rhythm { chipbox_write(0x58, 0b11); }
+            if viz.rhythm { chipbox_write(0x58, viz.delay_word(true, true)); }
             viz_last = u32::MAX;
             if !viz.on { draw(song); }
             shown_s = u32::MAX;
