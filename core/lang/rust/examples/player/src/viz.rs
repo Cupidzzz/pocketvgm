@@ -278,7 +278,7 @@ const ICE_BASE: [u16; 5] = [
     rgb(0x0E, 0x36, 0x38),
 ];
 const ICE_ROCK: u16 = rgb(0x08, 0x20, 0x28);
-const ICE_CRYSTAL: u16 = rgb(0x1E, 0x6E, 0x7A);
+const ICE_CRYSTAL: u16 = rgb(0x28, 0x8E, 0x9A);
 const ICE_CRYSTAL_HI: u16 = rgb(0x3E, 0xA8, 0xB4);
 const ICE_SNOW: u16 = rgb(0x7A, 0xA8, 0xB4);
 const ICE_FLOOR: u16 = rgb(0x1A, 0x44, 0x4E);
@@ -768,7 +768,7 @@ fn ice_backdrop(lane: usize, h: usize, plot_w: usize, phase: i32) {
     let mut cx = PLOT_X as i32 - cspacing + coff;
     let mut cidx = (phase + lane as i32 * 23 + 14).div_euclid(cspacing);
     while cx < (PLOT_X + plot_w) as i32 + cspacing {
-        let tall = 7 + (hash2(cidx, lane as i32 * 91 + 3) % ((h / 3).max(4) as u32)) as i32;
+        let tall = 10 + (hash2(cidx, lane as i32 * 91 + 3) % ((h / 3).max(4) as u32)) as i32;
         for dy in 0..tall {
             // Diamond profile: wide near the base, pointed top.
             let half = if dy < tall / 3 {
@@ -894,8 +894,8 @@ fn sprite_color(theme: Theme, ch: u8) -> Option<u16> {
         (_, b'B') => rgb(0x1A, 0x1A, 0x1A), // boots
         (Theme::Jungle, b'G') => rgb(0x3F, 0x7A, 0x34),
         (Theme::Jungle, b'D') => rgb(0x2C, 0x3E, 0x5A),
-        (Theme::Castle, b'H') => rgb(0x2A, 0x1E, 0x3A), // hat
-        (Theme::Castle, b'P') => rgb(0x4A, 0x2E, 0x5E), // coat
+        (Theme::Castle, b'H') => rgb(0x3E, 0x2C, 0x54), // hat
+        (Theme::Castle, b'P') => rgb(0x74, 0x42, 0x92), // coat
         (Theme::Castle, b'D') => rgb(0x24, 0x20, 0x30),
         (Theme::Ice, b'W') => rgb(0xE8, 0xE4, 0xDA), // fur hood
         (Theme::Ice, b'O') => rgb(0xD8, 0x58, 0x28), // parka
@@ -1009,7 +1009,7 @@ fn draw_actor(
                         let wx = hand_x + i;
                         let wy = hand_y as i32 - dy;
                         if wx >= 0 && wy >= y0 as i32 {
-                            ui::rect(wx as usize, wy as usize, 1, 1, rgb(0x8A, 0x62, 0x3A));
+                            ui::rect(wx as usize, wy as usize, 1, 1, rgb(0xD8, 0xA8, 0x60));
                         }
                     }
                     if flash > 0 {
