@@ -12,16 +12,21 @@
 //! synthesized from shadow key/volume with a short release decay;
 //! percussive patches decaying under a held key will overhang.
 //! Note style: editor blocks (solid block, light top edge, head
-//! highlight). Jungle theme (Camila-approved preview, no pitch
+//! highlight). Theme pack (Camila-approved previews, no pitch
 //! labels): left channel panel with waveform glyph + real level
-//! bar, each lane a dark jungle scenery layer scrolling with the
-//! notes, and a small pixel soldier at the playhead/judgment line
-//! who fires on note onsets. Scenery turns off above 8 lanes so
-//! compressed lanes stay readable; panel and soldier remain while
-//! they fit. Level bars are mono (one bar per channel): the
-//! hardware exposes one level per channel, no L/R split.
+//! bar, each lane a dark scenery layer scrolling with the notes,
+//! and a small pixel character at the playhead/judgment line who
+//! acts on note onsets. Four themes cycle with START: jungle
+//! (soldier/gun), gothic castle (hunter/whip), outer space
+//! (spaceship/laser), icy crystal cave (explorer/flare). Only
+//! the scenery layer and character change; panel and notes are
+//! shared. Scenery turns off above 8 lanes so compressed lanes
+//! stay readable; panel and character remain while they fit.
+//! Level bars are mono (one bar per channel): the hardware
+//! exposes one level per channel, no L/R split.
 
 use crate::ui;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// History columns kept per lane; one column is sampled per viz tick
 /// (~30 Hz from song_loop), so the window covers about 3.5 seconds.
@@ -158,9 +163,72 @@ const PANEL_W: usize = 50; // left channel panel (label/wave/level)
 const PLOT_X: usize = 52; // note area starts here; breakdown roll
                           // is COLS*2 = 208 px, ending at x=260
 
-/// Jungle theme palette: dark scenery so bright channel-colour
-/// notes keep their contrast. Lane base cycles like the preview
-/// (green, teal, green, violet, brown).
+/// The four switchable themes. START cycles them in this order
+/// while a viz view is up (see is_theme_switch). The choice is
+/// kept in a session-global so it survives view, subsong and
+/// track changes; there is no settings store in the firmware,
+/// so it resets to jungle on power-off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Theme {
+    Jungle,
+    Castle,
+    Space,
+    Ice,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 4] =
+        [Theme::Jungle, Theme::Castle, Theme::Space, Theme::Ice];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Theme::Jungle => "JUNGLE",
+            Theme::Castle => "CASTLE",
+            Theme::Space => "SPACE",
+            Theme::Ice => "ICE CAVE",
+        }
+    }
+
+    pub fn next(self) -> Theme {
+        match self {
+            Theme::Jungle => Theme::Castle,
+            Theme::Castle => Theme::Space,
+            Theme::Space => Theme::Ice,
+            Theme::Ice => Theme::Jungle,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Theme::Jungle => 0,
+            Theme::Castle => 1,
+            Theme::Space => 2,
+            Theme::Ice => 3,
+        }
+    }
+}
+
+static CURRENT_THEME: AtomicUsize = AtomicUsize::new(0);
+
+fn current_theme() -> Theme {
+    Theme::ALL[CURRENT_THEME.load(Relaxed) % Theme::ALL.len()]
+}
+
+/// Pocket START button (cont1_key bit 15; see PocketControls in
+/// the minibreak example). It is unused everywhere else in the
+/// player: R is hold-to-fast-forward, SELECT opens the browser,
+/// X/L/Y and the d-pad are taken by view/lane/mute/song, so
+/// START is the free, discoverable theme switch.
+pub const BTN_START: u16 = 1 << 15;
+
+/// Theme switching only while a viz view is showing, so the
+/// name banner is visible and START stays inert elsewhere.
+pub fn is_theme_switch(edge: u16, viz_on: bool) -> bool {
+    viz_on && edge & BTN_START != 0
+}
+
+/// Theme palettes: dark scenery so bright channel-colour notes
+/// keep their contrast. Lane base cycles like the previews.
 const JUNGLE_BASE: [u16; 5] = [
     rgb(0x17, 0x3D, 0x24),
     rgb(0x17, 0x33, 0x3D),
@@ -173,16 +241,60 @@ const JUNGLE_CANOPY_HI: u16 = rgb(0x1E, 0x4A, 0x2A);
 const JUNGLE_TRUNK: u16 = rgb(0x0A, 0x1F, 0x10);
 const JUNGLE_GROUND: u16 = rgb(0x24, 0x1D, 0x0E);
 const JUNGLE_GRID: u16 = rgb(0x2E, 0x4A, 0x34);
+
+const CASTLE_BASE: [u16; 5] = [
+    rgb(0x1E, 0x1E, 0x3D),
+    rgb(0x24, 0x1E, 0x3A),
+    rgb(0x1C, 0x24, 0x40),
+    rgb(0x2A, 0x20, 0x38),
+    rgb(0x20, 0x1C, 0x34),
+];
+const CASTLE_BRICK: u16 = rgb(0x14, 0x14, 0x2C);
+const CASTLE_WINDOW: u16 = rgb(0x2E, 0x44, 0x6E);
+const CASTLE_WINDOW_HI: u16 = rgb(0x4A, 0x68, 0x9A);
+const CASTLE_CANDLE: u16 = rgb(0xF0, 0xA0, 0x38);
+const CASTLE_FLOOR: u16 = rgb(0x12, 0x10, 0x24);
+const CASTLE_GRID: u16 = rgb(0x34, 0x34, 0x54);
+
+const SPACE_BASE: [u16; 5] = [
+    rgb(0x08, 0x0E, 0x24),
+    rgb(0x0A, 0x10, 0x2E),
+    rgb(0x0C, 0x0C, 0x28),
+    rgb(0x10, 0x0E, 0x2A),
+    rgb(0x08, 0x14, 0x2C),
+];
+const SPACE_STAR: u16 = rgb(0x8A, 0x9A, 0xC8);
+const SPACE_STAR_DIM: u16 = rgb(0x3E, 0x4E, 0x74);
+const SPACE_NEBULA: u16 = rgb(0x2A, 0x1E, 0x44);
+const SPACE_PLANET: u16 = rgb(0x3A, 0x44, 0x8A);
+const SPACE_PLANET_HI: u16 = rgb(0x5A, 0x68, 0xB8);
+const SPACE_GRID: u16 = rgb(0x1E, 0x2A, 0x4A);
+
+const ICE_BASE: [u16; 5] = [
+    rgb(0x0E, 0x2E, 0x36),
+    rgb(0x10, 0x34, 0x3A),
+    rgb(0x0C, 0x2A, 0x34),
+    rgb(0x12, 0x30, 0x40),
+    rgb(0x0E, 0x36, 0x38),
+];
+const ICE_ROCK: u16 = rgb(0x08, 0x20, 0x28);
+const ICE_CRYSTAL: u16 = rgb(0x1E, 0x6E, 0x7A);
+const ICE_CRYSTAL_HI: u16 = rgb(0x3E, 0xA8, 0xB4);
+const ICE_SNOW: u16 = rgb(0x7A, 0xA8, 0xB4);
+const ICE_FLOOR: u16 = rgb(0x1A, 0x44, 0x4E);
+const ICE_GRID: u16 = rgb(0x24, 0x4E, 0x58);
+
 const PANEL_BG: u16 = rgb(0x14, 0x1A, 0x22);
 const PANEL_BG_SEL: u16 = rgb(0x26, 0x30, 0x3E);
 const LEVEL_TRACK: u16 = rgb(0x2A, 0x32, 0x3E);
 
 /// Scenery only while lanes are tall enough to read notes over
-/// it. Above 8 lanes (VRC7 11, N163 13, multi-chip) lanes fall
-/// back to the plain editor bands; the panel keeps label + level
-/// bar (waveform shrinks away under 16 px lane height) and the
-/// soldier stays while the top lane is at least 14 px.
-fn jungle_on(lane_count: usize) -> bool {
+/// it, for every theme. Above 8 lanes (VRC7 11, N163 13,
+/// multi-chip) lanes fall back to the plain editor bands; the
+/// panel keeps label + level bar (waveform shrinks away under
+/// 16 px lane height) and the character stays while the top
+/// lane is at least 14 px (so it is gone at 13+ lanes).
+fn scenery_on(_theme: Theme, lane_count: usize) -> bool {
     lane_count <= 8
 }
 
@@ -202,7 +314,10 @@ fn lane_y(lane: usize, h: usize) -> usize {
     TOP + lane * (h + LANE_GAP)
 }
 
-/// Toolbar header + footer hint bar, editor style.
+/// Toolbar header + footer hint bar, editor style. The footer
+/// names the theme switch (START) so it is discoverable; the
+/// d-pad subsong hint moved out to make room (up/down still
+/// change subsong).
 fn chrome(title: &str, mode: &str) {
     ui::rect(0, 0, ui::W, 16, FS_PANEL);
     ui::rect(0, 16, ui::W, 1, FS_GRID_OCT);
@@ -211,7 +326,21 @@ fn chrome(title: &str, mode: &str) {
     ui::text(16 + mode.len() * 8 + 8, 4, title, FS_TEXT_DIM, 1);
     ui::rect(0, ui::H - 16, ui::W, 16, FS_PANEL);
     ui::rect(0, ui::H - 17, ui::W, 1, FS_GRID_OCT);
-    ui::text(8, ui::H - 12, "X view  L lane  Y mute  ^v song", FS_TEXT_DIM, 1);
+    ui::text(4, ui::H - 12, "X view L lane Y mute START theme", FS_TEXT_DIM, 1);
+}
+
+/// Brief theme-name banner after a START switch, centred over
+/// the lanes so the change is unmistakable in either view.
+fn theme_banner(theme: Theme) {
+    let label = theme.name();
+    let w = (label.len() + 8) * 8 + 16; // "THEME: " + name
+    let x = (ui::W - w) / 2;
+    let y = ui::H / 2 - 10;
+    ui::rect(x, y, w, 20, FS_PANEL);
+    ui::rect(x, y, w, 1, FS_PLAYHEAD);
+    ui::rect(x, y + 19, w, 1, FS_PLAYHEAD);
+    ui::text(x + 8, y + 6, "THEME: ", FS_TEXT_DIM, 1);
+    ui::text(x + 8 + 7 * 8, y + 6, label, FS_TEXT, 1);
 }
 
 /// Waveform glyph shape per channel kind, for the panel.
@@ -337,7 +466,7 @@ fn channel_panel(viz: &Viz, lane: usize, h: usize) {
     let (wave_h, bar_h) = panel_layout(h);
     if h >= 23 {
         // Stacked: label, waveform, level bar. Content width 32
-        // leaves the right strip of the top lane for the soldier.
+        // leaves the right strip of the top lane for the character.
         let label_color = if muted { FS_TEXT_DIM } else { COLORS[kind] };
         ui::text(6, y0 + 2, label, label_color, 1);
         if muted {
@@ -391,13 +520,34 @@ fn channel_panel(viz: &Viz, lane: usize, h: usize) {
     }
 }
 
-/// Lane backdrop. Jungle theme (<= 8 lanes): dark scenery layer
-/// per lane — canopy silhouettes and trunks scrolling at parallax
-/// speed tied to the note scroll, ground strip at the bottom,
+/// Rectangle clipped to the plot area of one lane, so scenery
+/// shapes can scroll partly off either edge.
+fn crect(x: i32, y: i32, w: i32, h: i32, c: u16, plot_w: usize, y0: usize, lane_h: usize) {
+    let x0 = x.max(PLOT_X as i32);
+    let x1 = (x + w).min((PLOT_X + plot_w) as i32);
+    let yy0 = y.max(y0 as i32);
+    let yy1 = (y + h).min((y0 + lane_h) as i32);
+    if x1 > x0 && yy1 > yy0 {
+        ui::rect(x0 as usize, yy0 as usize, (x1 - x0) as usize, (yy1 - yy0) as usize, c);
+    }
+}
+
+/// Deterministic 2D hash for star/snow placement (fixed pattern,
+/// scrolls with the phase; no RNG state).
+fn hash2(a: i32, b: i32) -> u32 {
+    let mut v = (a as u32).wrapping_mul(2654435761) ^ (b as u32).wrapping_mul(40503);
+    v ^= v >> 13;
+    v = v.wrapping_mul(0x5BD1E995);
+    v ^ (v >> 15)
+}
+
+/// Lane backdrop. Themed scenery (<= 8 lanes): dark per-lane
+/// layer scrolling at parallax speed tied to the note scroll,
 /// faint beat grid. Above 8 lanes: plain editor bands with beat
-/// grid and octave lines, for readability. `phase` is the scroll
-/// offset in px (sign follows note movement); `col_px`/`cols`
-/// describe the note columns for the beat grid.
+/// grid and octave lines, for readability, whatever the theme.
+/// `phase` is the scroll offset in px (sign follows note
+/// movement); `col_px`/`cols` describe the note columns for the
+/// beat grid.
 fn lane_backdrop(
     viz: &Viz,
     lane: usize,
@@ -408,7 +558,7 @@ fn lane_backdrop(
     phase: i32,
 ) {
     let y0 = lane_y(lane, h);
-    if !jungle_on(viz.lane_count) {
+    if !scenery_on(viz.theme, viz.lane_count) {
         let band = if lane % 2 == 0 { FS_LANE_A } else { FS_LANE_B };
         ui::rect(PLOT_X, y0, plot_w, h, band);
         for c in (0..=cols).step_by(15) {
@@ -423,6 +573,34 @@ fn lane_backdrop(
         ui::rect(PLOT_X, y0 + h - 1, plot_w, 1, FS_GRID);
         return;
     }
+    let grid = match viz.theme {
+        Theme::Jungle => {
+            jungle_backdrop(lane, h, plot_w, phase);
+            JUNGLE_GRID
+        }
+        Theme::Castle => {
+            castle_backdrop(lane, h, plot_w, phase);
+            CASTLE_GRID
+        }
+        Theme::Space => {
+            space_backdrop(lane, h, plot_w, phase);
+            SPACE_GRID
+        }
+        Theme::Ice => {
+            ice_backdrop(lane, h, plot_w, phase);
+            ICE_GRID
+        }
+    };
+    // Faint beat grid over the scenery (floor strips are part of
+    // each backdrop; grid stops above the bottom 3 px).
+    for c in (0..=cols).step_by(15) {
+        ui::rect(PLOT_X + c * col_px, y0, 1, h - 3, grid);
+    }
+}
+
+/// Jungle: canopy silhouettes and trunks over a ground strip.
+fn jungle_backdrop(lane: usize, h: usize, plot_w: usize, phase: i32) {
+    let y0 = lane_y(lane, h);
     ui::rect(PLOT_X, y0, plot_w, h, JUNGLE_BASE[lane % 5]);
     // Canopy trees: centres every 38 px, offset per lane so layers
     // differ; ellipse spans from a normalized table (no sqrt).
@@ -453,17 +631,192 @@ fn lane_backdrop(
         }
         cx += spacing;
     }
-    // Ground strip + faint beat grid over the scenery.
     ui::rect(PLOT_X, y0 + h - 3, plot_w, 3, JUNGLE_GROUND);
-    for c in (0..=cols).step_by(15) {
-        ui::rect(PLOT_X + c * col_px, y0, 1, h - 3, JUNGLE_GRID);
-    }
 }
 
-/// Pixel soldier (original 8x15 sprite) standing at the left of
-/// the playhead/judgment line in the top lane, gun pointing
-/// right. `flash` > 0 draws the muzzle flash and tracer; it is
-/// set from real note onsets (see sample()/draw_rhythm).
+/// Gothic castle: brick courses, arched windows with moonlit
+/// glass, candle flames along the floor.
+fn castle_backdrop(lane: usize, h: usize, plot_w: usize, phase: i32) {
+    let y0 = lane_y(lane, h);
+    ui::rect(PLOT_X, y0, plot_w, h, CASTLE_BASE[lane % 5]);
+    // Brick courses: horizontal mortar lines, staggered joints.
+    let mut row = 0i32;
+    let mut by = y0 as i32 + 5;
+    while by < (y0 + h - 3) as i32 {
+        ui::rect(PLOT_X, by as usize, plot_w, 1, CASTLE_BRICK);
+        let joint_off = (phase + row * 9 + lane as i32 * 13).rem_euclid(18);
+        let mut jx = PLOT_X as i32 - 18 + joint_off;
+        while jx < (PLOT_X + plot_w) as i32 {
+            crect(jx, by - 5, 1, 5, CASTLE_BRICK, plot_w, y0, h);
+            jx += 18;
+        }
+        by += 6;
+        row += 1;
+    }
+    // Arched windows every 64 px: pointed-arch silhouette in
+    // moonlit glass with a brighter mullion cross.
+    let spacing = 64i32;
+    let off = (phase + lane as i32 * 29).rem_euclid(spacing);
+    let mut wx = PLOT_X as i32 - spacing + off;
+    let win_h = (h - 8).max(8) as i32;
+    while wx < (PLOT_X + plot_w) as i32 + spacing {
+        // Arch top narrows over the first 5 rows.
+        for dy in 0..win_h {
+            let inset = if dy < 5 { 5 - dy } else { 0 };
+            let c = if dy < 3 { CASTLE_WINDOW_HI } else { CASTLE_WINDOW };
+            crect(wx + inset, y0 as i32 + 2 + dy, 14 - 2 * inset, 1, c, plot_w, y0, h);
+        }
+        crect(wx + 6, y0 as i32 + 2, 2, win_h, CASTLE_BRICK, plot_w, y0, h);
+        crect(wx, y0 as i32 + 2 + win_h / 2, 14, 1, CASTLE_BRICK, plot_w, y0, h);
+        wx += spacing;
+    }
+    // Candles on the floor between windows: tiny flame + glow.
+    let coff = (phase + lane as i32 * 29 + 32).rem_euclid(spacing);
+    let mut cx = PLOT_X as i32 - spacing + coff;
+    while cx < (PLOT_X + plot_w) as i32 + spacing {
+        crect(cx, y0 as i32 + h as i32 - 7, 2, 3, CASTLE_CANDLE, plot_w, y0, h);
+        crect(cx, y0 as i32 + h as i32 - 8, 1, 1, 0xFFFF, plot_w, y0, h);
+        cx += spacing;
+    }
+    ui::rect(PLOT_X, y0 + h - 3, plot_w, 3, CASTLE_FLOOR);
+}
+
+/// Outer space: two star layers (far layer scrolls at half the
+/// near layer), a faint nebula band, and a ringed planet
+/// drifting through every third lane.
+fn space_backdrop(lane: usize, h: usize, plot_w: usize, phase: i32) {
+    let y0 = lane_y(lane, h);
+    ui::rect(PLOT_X, y0, plot_w, h, SPACE_BASE[lane % 5]);
+    // Nebula: soft diagonal band, offset per lane.
+    for i in 0..plot_w as i32 {
+        let t = (i + phase + lane as i32 * 47).rem_euclid(160);
+        if t < 44 {
+            let ny = y0 as i32 + (h as i32) / 3 + (t - 22) / 6;
+            crect(PLOT_X as i32 + i, ny, 1, 5, SPACE_NEBULA, plot_w, y0, h);
+        }
+    }
+    // Stars on a hashed grid; cell coordinates scroll with the
+    // phase so stars drift with the scenery, not the notes.
+    for (cell, speed_num, color) in [(14i32, 1i32, SPACE_STAR_DIM), (22, 2, SPACE_STAR)] {
+        let scroll = phase * speed_num / 2 + lane as i32 * 31;
+        let first = (scroll).div_euclid(cell);
+        for gx in first - 1..first + (plot_w as i32 / cell) + 2 {
+            for gy in 0..(h as i32 / cell + 1) {
+                let v = hash2(gx, gy * 7 + lane as i32 * 131 + cell);
+                if v % 3 == 0 {
+                    continue; // sparse
+                }
+                let sx = PLOT_X as i32 + gx * cell - scroll + (v % cell as u32) as i32;
+                let sy = y0 as i32 + gy * cell + ((v >> 8) % cell as u32) as i32;
+                crect(sx, sy, 1, 1, color, plot_w, y0, h);
+                if v % 11 == 0 {
+                    crect(sx + 1, sy, 1, 1, color, plot_w, y0, h);
+                }
+            }
+        }
+    }
+    // Ringed planet in every third lane, slow drift.
+    if lane % 3 == 1 {
+        let spacing = 320i32;
+        let off = (phase / 3 + lane as i32 * 97).rem_euclid(spacing);
+        let cx = PLOT_X as i32 - 40 + off;
+        let cy = y0 as i32 + h as i32 / 2;
+        let r = ((h as i32) / 3).clamp(5, 10);
+        for dy in -r..=r {
+            let hw = (r * r - dy * dy).max(0);
+            // integer sqrt by table-free approximation: hw is
+            // small (<=100), linear scan is fine.
+            let mut s = 0;
+            while (s + 1) * (s + 1) <= hw {
+                s += 1;
+            }
+            let c = if dy < -r / 3 { SPACE_PLANET_HI } else { SPACE_PLANET };
+            crect(cx - s, cy + dy, 2 * s + 1, 1, c, plot_w, y0, h);
+        }
+        // Ring: shallow ellipse line through the planet.
+        for dx in -(r + 7)..=(r + 7) {
+            let ry = dx.abs() * 2 / (r + 7);
+            crect(cx + dx, cy + ry, 1, 1, SPACE_STAR_DIM, plot_w, y0, h);
+        }
+    }
+    ui::rect(PLOT_X, y0 + h - 3, plot_w, 3, SPACE_BASE[(lane + 2) % 5]);
+}
+
+/// Icy crystal cave: stalactites from the ceiling, crystal
+/// shards on the floor, drifting snow specks.
+fn ice_backdrop(lane: usize, h: usize, plot_w: usize, phase: i32) {
+    let y0 = lane_y(lane, h);
+    ui::rect(PLOT_X, y0, plot_w, h, ICE_BASE[lane % 5]);
+    // Stalactites: triangles hanging from the top, lengths vary
+    // by hash so the ceiling is irregular.
+    let spacing = 26i32;
+    let off = (phase + lane as i32 * 19).rem_euclid(spacing);
+    let mut sx = PLOT_X as i32 - spacing + off;
+    let mut idx = (phase + lane as i32 * 19).div_euclid(spacing);
+    while sx < (PLOT_X + plot_w) as i32 + spacing {
+        let len = 5 + (hash2(idx, lane as i32 * 57) % ((h / 3).max(4) as u32)) as i32;
+        for dy in 0..len {
+            let half = (len - dy) * 5 / len.max(1);
+            crect(sx - half, y0 as i32 + dy, 2 * half + 1, 1, ICE_ROCK, plot_w, y0, h);
+        }
+        sx += spacing;
+        idx += 1;
+    }
+    // Crystal shards: upright diamonds on the floor.
+    let cspacing = 44i32;
+    let coff = (phase + lane as i32 * 23 + 14).rem_euclid(cspacing);
+    let mut cx = PLOT_X as i32 - cspacing + coff;
+    let mut cidx = (phase + lane as i32 * 23 + 14).div_euclid(cspacing);
+    while cx < (PLOT_X + plot_w) as i32 + cspacing {
+        let tall = 7 + (hash2(cidx, lane as i32 * 91 + 3) % ((h / 3).max(4) as u32)) as i32;
+        for dy in 0..tall {
+            // Diamond profile: wide near the base, pointed top.
+            let half = if dy < tall / 3 {
+                dy * 4 / (tall / 3).max(1)
+            } else {
+                (tall - dy) * 4 / (tall - tall / 3).max(1)
+            };
+            let c = if dy >= tall - 3 { ICE_CRYSTAL_HI } else { ICE_CRYSTAL };
+            crect(
+                cx - half,
+                y0 as i32 + h as i32 - 3 - tall + dy,
+                2 * half + 1,
+                1,
+                c,
+                plot_w,
+                y0,
+                h,
+            );
+        }
+        // Small side shard.
+        crect(cx + 6, y0 as i32 + h as i32 - 8, 3, 5, ICE_CRYSTAL, plot_w, y0, h);
+        cx += cspacing;
+        cidx += 1;
+    }
+    // Snow specks drifting with the scroll.
+    let cell = 18i32;
+    let scroll = phase + lane as i32 * 41;
+    let first = scroll.div_euclid(cell);
+    for gx in first - 1..first + (plot_w as i32 / cell) + 2 {
+        for gy in 0..(h as i32 / cell + 1) {
+            let v = hash2(gx * 3 + 1, gy * 11 + lane as i32 * 77);
+            if v % 2 == 0 {
+                continue;
+            }
+            let px = PLOT_X as i32 + gx * cell - scroll + (v % cell as u32) as i32;
+            let py = y0 as i32 + gy * cell + ((v >> 8) % cell as u32) as i32;
+            crect(px, py, 1, 1, ICE_SNOW, plot_w, y0, h);
+        }
+    }
+    ui::rect(PLOT_X, y0 + h - 3, plot_w, 3, ICE_FLOOR);
+}
+
+/// Pixel characters (original sprites) standing at the left of
+/// the playhead/judgment line in the top lane, acting rightward.
+/// `flash` > 0 draws the action effect (muzzle flash / whip
+/// crack / laser / flare); it is set from real note onsets (see
+/// sample()/draw_rhythm), so gated beats act per beat, bridged
+/// holds act once, and muted lanes never act.
 const SOLDIER: [&str; 15] = [
     ".GGGGG..",
     "GGGGGGG.",
@@ -482,40 +835,210 @@ const SOLDIER: [&str; 15] = [
     "BB...BB.",
 ];
 
-fn draw_soldier(playhead_x: usize, y0: usize, lane_h_px: usize, flash: u8) {
+/// Gothic hunter: wide hat, long coat, whip arm raised.
+const HUNTER: [&str; 15] = [
+    ".HHHHHH.",
+    "HHHHHHHH",
+    ".SSSSSS.",
+    ".SSSS...",
+    "..PPPP..",
+    ".PPPPPPA",
+    "PPPPPP..",
+    "PPPPPP..",
+    ".PPPP...",
+    ".PPPP...",
+    ".PP.PP..",
+    ".PP.PP..",
+    ".DD.DD..",
+    ".DD.DD..",
+    "BB...BB.",
+];
+
+/// Explorer in a hooded parka, flare gun raised.
+const EXPLORER: [&str; 15] = [
+    ".WWWWWW.",
+    "WWWWWWWW",
+    "WWSSSSWW",
+    "WWSSSSW.",
+    ".WWWW...",
+    ".OOOOOA.",
+    "OOOOOO..",
+    "OOOOOO..",
+    ".OOOO...",
+    ".DDDD...",
+    ".DD.DD..",
+    ".DD.DD..",
+    ".DD.DD..",
+    ".DD.DD..",
+    "BB...BB.",
+];
+
+/// Spaceship, nose right (drawn wider than the humanoids and
+/// centred in the lane instead of standing on the floor).
+const SHIP: [&str; 9] = [
+    "....RR......",
+    "...RWW......",
+    "..RWWWW.....",
+    ".RWWWWWWWWN.",
+    "RWWWWCCWWWWN",
+    ".RWWWWWWWWN.",
+    "..RWWWW.....",
+    "...RWW......",
+    "....RR......",
+];
+
+fn sprite_color(theme: Theme, ch: u8) -> Option<u16> {
+    Some(match (theme, ch) {
+        (_, b'S') => rgb(0xE8, 0xB0, 0x88), // skin
+        (_, b'A') => rgb(0xE8, 0xB0, 0x88), // hand
+        (_, b'B') => rgb(0x1A, 0x1A, 0x1A), // boots
+        (Theme::Jungle, b'G') => rgb(0x3F, 0x7A, 0x34),
+        (Theme::Jungle, b'D') => rgb(0x2C, 0x3E, 0x5A),
+        (Theme::Castle, b'H') => rgb(0x2A, 0x1E, 0x3A), // hat
+        (Theme::Castle, b'P') => rgb(0x4A, 0x2E, 0x5E), // coat
+        (Theme::Castle, b'D') => rgb(0x24, 0x20, 0x30),
+        (Theme::Ice, b'W') => rgb(0xE8, 0xE4, 0xDA), // fur hood
+        (Theme::Ice, b'O') => rgb(0xD8, 0x58, 0x28), // parka
+        (Theme::Ice, b'D') => rgb(0x3A, 0x44, 0x52),
+        (Theme::Space, b'R') => rgb(0xC8, 0x38, 0x38), // fins
+        (Theme::Space, b'W') => rgb(0xC8, 0xD0, 0xDC), // hull
+        (Theme::Space, b'C') => rgb(0x38, 0xA8, 0xD8), // cockpit
+        (Theme::Space, b'N') => rgb(0x8A, 0x94, 0xA4), // nose
+        _ => return None,
+    })
+}
+
+/// Draw a sprite scaled to width x height at (x0, top).
+fn draw_sprite(theme: Theme, rows: &[&str], x0: usize, top: usize, width: usize, height: usize) {
+    let src_h = rows.len();
+    let src_w = rows[0].len();
+    for dy in 0..height {
+        let row = rows[dy * src_h / height].as_bytes();
+        for dx in 0..width {
+            if let Some(c) = sprite_color(theme, row[dx * src_w / width]) {
+                ui::rect(x0 + dx, top + dy, 1, 1, c);
+            }
+        }
+    }
+}
+
+/// The theme character at the playhead/judgment line. Humanoids
+/// stand on the top lane's floor like the jungle soldier; the
+/// spaceship hovers centred in the lane, nose at the line.
+fn draw_actor(
+    theme: Theme,
+    playhead_x: usize,
+    y0: usize,
+    lane_h_px: usize,
+    flash: u8,
+    tick: u32,
+) {
     if lane_h_px < 14 || playhead_x < 12 {
         return;
     }
-    let height = (lane_h_px - 2).min(30);
-    let width = 10usize;
-    let x0 = playhead_x - width - 2;
-    let feet = y0 + lane_h_px - 1;
-    let top = feet - height;
-    for dy in 0..height {
-        let row = SOLDIER[dy * 15 / height].as_bytes();
-        for dx in 0..width {
-            let c = match row[dx * 8 / width] {
-                b'G' => rgb(0x3F, 0x7A, 0x34),
-                b'S' => rgb(0xE8, 0xB0, 0x88),
-                b'D' => rgb(0x2C, 0x3E, 0x5A),
-                b'B' => rgb(0x1A, 0x1A, 0x1A),
-                b'A' => rgb(0xE8, 0xB0, 0x88),
-                _ => continue,
+    match theme {
+        Theme::Space => {
+            let width = 14usize;
+            let height = (lane_h_px - 4).min(18);
+            let x0 = playhead_x - width;
+            let top = y0 + (lane_h_px - height) / 2;
+            // Engine flame flickers with the tick; brighter and
+            // longer right after a laser shot.
+            let flame = if flash > 0 {
+                5
+            } else if tick % 2 == 0 {
+                3
+            } else {
+                2
             };
-            ui::rect(x0 + dx, top + dy, 1, 1, c);
+            let fy = top + height / 2;
+            ui::rect(x0 - flame, fy, flame, 2, rgb(0xF0, 0x78, 0x28));
+            ui::rect(x0 - flame + 1, fy, flame - 1, 1, rgb(0xFF, 0xC8, 0x40));
+            draw_sprite(theme, &SHIP, x0, top, width, height);
+            if flash > 0 {
+                // Laser beam from the nose into the note area.
+                let len = if flash > 2 { 16 } else { 10 };
+                ui::rect(playhead_x, fy, len, 2, rgb(0xF0, 0x38, 0x58));
+                ui::rect(playhead_x, fy, len, 1, 0xFFFF);
+                ui::rect(playhead_x - 1, fy - 1, 3, 4, rgb(0xFF, 0x88, 0xA8));
+            }
         }
-    }
-    // Gun: from the arm row to the playhead.
-    let gun_y = top + height * 6 / 15;
-    ui::rect(x0 + width - 3, gun_y, playhead_x - (x0 + width - 3), 2, rgb(0x22, 0x22, 0x22));
-    if flash > 0 {
-        // Muzzle flash diamond at the gun tip + tracer into the
-        // note area; longer while the flash is fresh.
-        let fx = playhead_x;
-        ui::rect(fx, gun_y - 1, 3, 4, rgb(0xFF, 0xC8, 0x40));
-        ui::rect(fx + 1, gun_y, 2, 2, 0xFFFF);
-        let tracer = if flash > 2 { 9 } else { 5 };
-        ui::rect(fx + 3, gun_y, tracer, 1, rgb(0xFF, 0x9E, 0x3C));
+        Theme::Jungle | Theme::Castle | Theme::Ice => {
+            let rows: &[&str] = match theme {
+                Theme::Jungle => &SOLDIER,
+                Theme::Castle => &HUNTER,
+                _ => &EXPLORER,
+            };
+            let height = (lane_h_px - 2).min(30);
+            let width = 10usize;
+            let x0 = playhead_x - width - 2;
+            let feet = y0 + lane_h_px - 1;
+            let top = feet - height;
+            draw_sprite(theme, rows, x0, top, width, height);
+            let hand_y = top + height * 6 / 15;
+            match theme {
+                Theme::Jungle => {
+                    // Gun from the arm row to the playhead.
+                    ui::rect(
+                        x0 + width - 3,
+                        hand_y,
+                        playhead_x - (x0 + width - 3),
+                        2,
+                        rgb(0x22, 0x22, 0x22),
+                    );
+                    if flash > 0 {
+                        ui::rect(playhead_x, hand_y - 1, 3, 4, rgb(0xFF, 0xC8, 0x40));
+                        ui::rect(playhead_x + 1, hand_y, 2, 2, 0xFFFF);
+                        let tracer = if flash > 2 { 9 } else { 5 };
+                        ui::rect(playhead_x + 3, hand_y, tracer, 1, rgb(0xFF, 0x9E, 0x3C));
+                    }
+                }
+                Theme::Castle => {
+                    // Whip: coiled arc at rest; on a note onset it
+                    // cracks out to just past the playhead.
+                    let hand_x = (x0 + width - 1) as i32;
+                    let (reach, lift) = if flash > 0 {
+                        (playhead_x as i32 + 7 - hand_x, 7)
+                    } else {
+                        (6, 5)
+                    };
+                    for i in 0..=reach {
+                        // Quadratic arc: rises then falls to the tip.
+                        let t = i * 10 / reach.max(1); // 0..10
+                        let dy = lift * t * (10 - t) / 25;
+                        let wx = hand_x + i;
+                        let wy = hand_y as i32 - dy;
+                        if wx >= 0 && wy >= y0 as i32 {
+                            ui::rect(wx as usize, wy as usize, 1, 1, rgb(0x8A, 0x62, 0x3A));
+                        }
+                    }
+                    if flash > 0 {
+                        // Crack star at the whip tip.
+                        let tx = playhead_x + 7;
+                        ui::rect(tx - 2, hand_y, 5, 1, 0xFFFF);
+                        ui::rect(tx, hand_y - 2, 1, 5, rgb(0xFF, 0xC8, 0x40));
+                    }
+                }
+                _ => {
+                    // Flare gun: short barrel; on an onset a flare
+                    // orb bursts at the playhead with rays.
+                    ui::rect(x0 + width - 3, hand_y, 5, 2, rgb(0x8A, 0x30, 0x20));
+                    if flash > 0 {
+                        let fx = playhead_x + 2;
+                        let r = if flash > 2 { 3 } else { 2 };
+                        ui::rect(fx - r, hand_y - r, 2 * r + 1, 2 * r + 1, rgb(0xF0, 0x58, 0x28));
+                        ui::rect(fx - 1, hand_y - 1, 3, 3, rgb(0xFF, 0xC8, 0x40));
+                        ui::rect(fx, hand_y, 1, 1, 0xFFFF);
+                        // Rays + falling sparks.
+                        ui::rect(fx - r - 3, hand_y, 3, 1, rgb(0xFF, 0x9E, 0x3C));
+                        ui::rect(fx + r + 1, hand_y, 3, 1, rgb(0xFF, 0x9E, 0x3C));
+                        ui::rect(fx, hand_y - r - 3, 1, 3, rgb(0xFF, 0x9E, 0x3C));
+                        ui::rect(fx + 2, hand_y + r + 2, 1, 2, rgb(0xF0, 0x78, 0x28));
+                        ui::rect(fx - 3, hand_y + r + 1, 1, 2, rgb(0xF0, 0x78, 0x28));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -632,10 +1155,14 @@ pub struct Viz {
     /// gated channels do not flicker the bar to empty between
     /// beats. Still the channel's real level, just held.
     level_hold: [u8; MAX_LANES],
-    /// Soldier muzzle-flash countdown (frames), set on note
+    /// Character action-effect countdown (frames), set on note
     /// onsets at the playhead (breakdown) or judgment line
     /// (rhythm).
-    soldier_flash: u8,
+    actor_flash: u8,
+    /// Active theme (session-persistent, see CURRENT_THEME).
+    pub theme: Theme,
+    /// Frames left to show the theme-name banner after a switch.
+    theme_flash: u8,
 }
 
 /// Lane kinds in display order for an expansion byte and an N163
@@ -708,8 +1235,18 @@ impl Viz {
             absent_muted: 0,
             tick: 0,
             level_hold: [0; MAX_LANES],
-            soldier_flash: 0,
+            actor_flash: 0,
+            theme: current_theme(),
+            theme_flash: 0,
         }
+    }
+
+    /// Cycle to the next theme (START in a viz view), remember
+    /// it for the session, and show the name banner briefly.
+    pub fn cycle_theme(&mut self) {
+        self.theme = self.theme.next();
+        CURRENT_THEME.store(self.theme.index(), Relaxed);
+        self.theme_flash = 75; // ~2.5 s at the 30 Hz viz tick
     }
 
     /// Adjust the N163 lane set to a new channel count, preserving
@@ -804,7 +1341,7 @@ impl Viz {
         self.hist = [[(-1, 0); COLS]; MAX_LANES];
         self.head = 0;
         self.vrc7_level = [0; 6];
-        self.soldier_flash = 0;
+        self.actor_flash = 0;
         self.flash = [0; MAX_LANES];
         self.level_hold = [0; MAX_LANES];
     }
@@ -845,13 +1382,14 @@ impl Viz {
         }
         self.head = (self.head + 1) % COLS;
         self.tick = self.tick.wrapping_add(1);
-        // Soldier fires on a true note onset at the playhead
+        self.theme_flash = self.theme_flash.saturating_sub(1);
+        // Character acts on a true note onset at the playhead
         // (newest column, breakdown view). Rhythm view fires at
         // the judgment line instead (draw_rhythm), 1.5 s later,
         // so it must not trigger here at spawn. Muted lanes make
         // no sound and do not fire. Beat pulses split by
         // effective() each produce a head, so he fires per beat;
-        // bridged holds produce one head, one shot.
+        // bridged holds produce one head, one action.
         if !self.rhythm {
             let onset = (0..self.lane_count).any(|lane| {
                 if self.mask >> lane & 1 == 0 {
@@ -861,9 +1399,9 @@ impl Viz {
                 vol > 0 && is_head
             });
             if onset {
-                self.soldier_flash = 4;
+                self.actor_flash = 4;
             } else {
-                self.soldier_flash = self.soldier_flash.saturating_sub(1);
+                self.actor_flash = self.actor_flash.saturating_sub(1);
             }
         }
     }
@@ -1152,19 +1690,19 @@ impl Viz {
 
     pub fn draw_rhythm(&mut self, title: &str) {
         ui::viz_begin_bg(FS_BG);
-        chrome(title, "RHYTHM");
+        chrome(title, self.theme.name());
         let h = lane_h(self.lane_count);
         let judge_x = 64usize;
         let px = 4usize; // px per column; spawn at judge + 45*4 = 244
         let plot_w = ui::W - PLOT_X - 2;
-        let mut soldier_onset = false;
+        let mut actor_onset = false;
         for lane in 0..self.lane_count {
             let kind = self.lanes[lane] as usize;
             let y0 = lane_y(lane, h);
             let muted = self.mask >> lane & 1 == 0;
             channel_panel(self, lane, h);
             // Scenery scrolls left with the flying notes, slower
-            // (parallax): notes move 4 px/col, jungle 2 px/frame.
+            // (parallax): notes move 4 px/col, scenery 2 px/frame.
             lane_backdrop(
                 self,
                 lane,
@@ -1182,7 +1720,7 @@ impl Viz {
             if v_now > 0 && head_now {
                 self.flash[lane] = 6;
                 if !muted {
-                    soldier_onset = true;
+                    actor_onset = true;
                 }
             }
             if self.flash[lane] > 0 {
@@ -1220,21 +1758,24 @@ impl Viz {
             // Judgment line on top of notes.
             ui::rect(judge_x, y0, 2, h, FS_PLAYHEAD);
         }
-        // Soldier at the judgment line fires on the same onsets
-        // that flash the lane (per beat for gated pulses).
-        if soldier_onset {
-            self.soldier_flash = 4;
+        // Character at the judgment line acts on the same
+        // onsets that flash the lane (per beat for gated pulses).
+        if actor_onset {
+            self.actor_flash = 4;
         }
-        draw_soldier(judge_x, TOP, h, self.soldier_flash);
-        if !soldier_onset {
-            self.soldier_flash = self.soldier_flash.saturating_sub(1);
+        draw_actor(self.theme, judge_x, TOP, h, self.actor_flash, self.tick);
+        if !actor_onset {
+            self.actor_flash = self.actor_flash.saturating_sub(1);
+        }
+        if self.theme_flash > 0 {
+            theme_banner(self.theme);
         }
         ui::viz_present();
     }
 
     pub fn draw(&self, title: &str) {
         ui::viz_begin_bg(FS_BG);
-        chrome(title, "JUNGLE");
+        chrome(title, self.theme.name());
         let h = lane_h(self.lane_count);
         let plot_w = COLS * 2; // 2 px per column, ends at 252
         let col_w = 2usize;
@@ -1266,15 +1807,18 @@ impl Viz {
                 );
             }
         }
-        // Soldier in the top lane at the playhead; flash state
-        // is driven by onsets in sample().
-        draw_soldier(PLOT_X, TOP, h, self.soldier_flash);
+        // Character in the top lane at the playhead; flash
+        // state is driven by onsets in sample().
+        draw_actor(self.theme, PLOT_X, TOP, h, self.actor_flash, self.tick);
         // Playhead: bright line + triangle marker at the top,
         // spanning all lanes like an editor cursor.
         let lanes_h = self.lane_count * (h + LANE_GAP) - LANE_GAP;
         ui::rect(PLOT_X - 1, TOP, 2, lanes_h, FS_PLAYHEAD);
         for i in 0..5usize {
             ui::rect(PLOT_X - 4 + i, TOP - 1 + i, 9 - 2 * i, 1, FS_PLAYHEAD);
+        }
+        if self.theme_flash > 0 {
+            theme_banner(self.theme);
         }
         ui::viz_present();
     }
@@ -1782,14 +2326,17 @@ mod tests {
     }
 
     #[test]
-    fn jungle_theme_thresholds_and_panel_layout() {
-        // Scenery on through 8 lanes (VRC6/5B/MMC5), off above.
-        assert!(jungle_on(5));
-        assert!(jungle_on(8));
-        assert!(!jungle_on(9));
-        assert!(!jungle_on(11)); // VRC7
-        assert!(!jungle_on(13)); // N163 x8
-        assert!(!jungle_on(29));
+    fn theme_thresholds_and_panel_layout() {
+        // Scenery on through 8 lanes (VRC6/5B/MMC5), off above,
+        // for every theme in the pack.
+        for theme in Theme::ALL {
+            assert!(scenery_on(theme, 5));
+            assert!(scenery_on(theme, 8));
+            assert!(!scenery_on(theme, 9));
+            assert!(!scenery_on(theme, 11)); // VRC7
+            assert!(!scenery_on(theme, 13)); // N163 x8
+            assert!(!scenery_on(theme, 29));
+        }
         // Panel: full waveform+bar at 5-8 lanes, small waveform
         // at 9-11, bar only at 12-13, label only below.
         assert_eq!(panel_layout(lane_h(5)), (14, 3));
@@ -1797,7 +2344,7 @@ mod tests {
         assert_eq!(panel_layout(lane_h(11)), (8, 3));
         assert_eq!(panel_layout(lane_h(13)), (0, 2));
         assert_eq!(panel_layout(lane_h(29)), (0, 0));
-        // Soldier fits the top lane through 11 lanes, not 13.
+        // Character fits the top lane through 11 lanes, not 13.
         assert!(lane_h(11) >= 14);
         assert!(lane_h(13) < 14);
         // Layout bounds: panel + roll inside the 266 px screen,
@@ -1825,16 +2372,16 @@ mod tests {
     }
 
     #[test]
-    fn soldier_fires_on_onsets_and_beats() {
+    fn actor_acts_on_onsets_and_beats() {
         let mut viz = Viz::new(0);
         // First onset fires; a constant-volume hold does not
         // re-fire and the flash decays away.
         sample_sq1(&mut viz, 12);
-        assert_eq!(viz.soldier_flash, 4);
+        assert_eq!(viz.actor_flash, 4);
         for _ in 0..6 {
             sample_sq1(&mut viz, 12);
         }
-        assert_eq!(viz.soldier_flash, 0);
+        assert_eq!(viz.actor_flash, 0);
         // Gated beat pulses (6,6,4 envelope, Megami Tensei II
         // pattern) fire once per beat.
         let mut viz = Viz::new(0);
@@ -1843,10 +2390,10 @@ mod tests {
         for _ in 0..4 {
             for vol in [6u8, 6, 4] {
                 sample_sq1(&mut viz, vol);
-                if viz.soldier_flash == 4 && prev != 4 {
+                if viz.actor_flash == 4 && prev != 4 {
                     fires += 1;
                 }
-                prev = viz.soldier_flash;
+                prev = viz.actor_flash;
             }
         }
         assert_eq!(fires, 4);
@@ -1854,12 +2401,83 @@ mod tests {
         let mut viz = Viz::new(0);
         viz.mask &= !1;
         sample_sq1(&mut viz, 12);
-        assert_eq!(viz.soldier_flash, 0);
+        assert_eq!(viz.actor_flash, 0);
         // Rhythm view: no firing at spawn (sample time); firing
         // happens at the judgment line in draw_rhythm.
         let mut viz = Viz::new(0);
         viz.rhythm = true;
         sample_sq1(&mut viz, 12);
-        assert_eq!(viz.soldier_flash, 0);
+        assert_eq!(viz.actor_flash, 0);
+    }
+    #[test]
+    fn theme_cycle_order_names_and_session_persistence() {
+        // START cycles jungle -> castle -> space -> ice -> jungle.
+        assert_eq!(Theme::Jungle.next(), Theme::Castle);
+        assert_eq!(Theme::Castle.next(), Theme::Space);
+        assert_eq!(Theme::Space.next(), Theme::Ice);
+        assert_eq!(Theme::Ice.next(), Theme::Jungle);
+        assert_eq!(Theme::Jungle.name(), "JUNGLE");
+        assert_eq!(Theme::Castle.name(), "CASTLE");
+        assert_eq!(Theme::Space.name(), "SPACE");
+        assert_eq!(Theme::Ice.name(), "ICE CAVE");
+        // Cycling remembers the choice for the session: a fresh
+        // Viz (next track) starts on the chosen theme, and the
+        // name banner is armed.
+        let mut viz = Viz::new(0);
+        viz.theme = Theme::Jungle;
+        viz.cycle_theme();
+        assert_eq!(viz.theme, Theme::Castle);
+        assert!(viz.theme_flash > 0);
+        assert_eq!(Viz::new(0).theme, Theme::Castle);
+        // Restore jungle so other tests see the default.
+        viz.theme = Theme::Ice;
+        viz.cycle_theme();
+        assert_eq!(Viz::new(0).theme, Theme::Jungle);
+    }
+
+    #[test]
+    fn theme_switch_input_is_start_only_in_viz() {
+        // START (bit 15) switches only while a viz view is up;
+        // the taken controls never do.
+        assert!(is_theme_switch(BTN_START, true));
+        assert!(!is_theme_switch(BTN_START, false));
+        assert!(!is_theme_switch(0, true));
+        for taken in [
+            1 << 0,  // up
+            1 << 1,  // down
+            1 << 2,  // left
+            1 << 3,  // right
+            1 << 4,  // A pause
+            1 << 5,  // B stop
+            1 << 6,  // X view
+            1 << 7,  // Y mute
+            1 << 8,  // L lane
+            1 << 9,  // R fast-forward (hold)
+            1 << 14, // SELECT browser
+        ] {
+            assert!(!is_theme_switch(taken, true));
+        }
+    }
+
+    #[test]
+    fn every_theme_character_acts_on_onsets() {
+        // Same onset source per theme: first onset acts, muted
+        // lane does not, rhythm view does not act at spawn.
+        for theme in Theme::ALL {
+            let mut viz = Viz::new(0);
+            viz.theme = theme;
+            sample_sq1(&mut viz, 12);
+            assert_eq!(viz.actor_flash, 4, "{theme:?} onset");
+            let mut viz = Viz::new(0);
+            viz.theme = theme;
+            viz.mask &= !1;
+            sample_sq1(&mut viz, 12);
+            assert_eq!(viz.actor_flash, 0, "{theme:?} muted");
+            let mut viz = Viz::new(0);
+            viz.theme = theme;
+            viz.rhythm = true;
+            sample_sq1(&mut viz, 12);
+            assert_eq!(viz.actor_flash, 0, "{theme:?} rhythm spawn");
+        }
     }
 }

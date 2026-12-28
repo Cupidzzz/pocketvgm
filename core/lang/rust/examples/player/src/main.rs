@@ -1362,7 +1362,11 @@ fn song_loop(
     loop {
         vu_tick(&mut vu_last);
         let edge = b.take();
-        if viz_enabled && edge & BTN_X != 0 {
+        if viz_enabled && viz::is_theme_switch(edge, viz.on) {
+            // START cycles the viz theme (jungle/castle/space/
+            // ice cave); name banner shows in the viz draw.
+            viz.cycle_theme();
+        } else if viz_enabled && edge & BTN_X != 0 {
             // Cycle: normal -> breakdown -> rhythm -> normal.
             // Rhythm delays audio 1.5 s (chipbox 0x58) so notes reach
             // the judgment line when heard; entering/leaving flushes
